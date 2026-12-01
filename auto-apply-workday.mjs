@@ -930,7 +930,7 @@ async function fillPrompt(page, box, answer) {
   let last = { ok: false, options: [] };
   for (const choice of choices.length ? choices : [answer]) {
     try {
-      last = await fillPromptOnce(page, box, choice);
+      last = await fillPromptOnce(page, box, choice, choices);
     } catch (err) {
       await page.keyboard.press('Escape').catch(() => {});
       last = { ok: false, options: [], error: err.message.split('\n')[0] };
@@ -940,7 +940,7 @@ async function fillPrompt(page, box, answer) {
   return last;
 }
 
-async function fillPromptOnce(page, box, answer) {
+async function fillPromptOnce(page, box, answer, alts = []) {
   const input = box.locator('input').first();
   const typed = String(answer).replace(/^=\s*/, '');
   // A wrong pick saved in a draft sits as a chip over the search box; remove it first.
@@ -972,10 +972,12 @@ async function fillPromptOnce(page, box, answer) {
     ({ loc, texts } = await visibleOptions(page));
   }
   for (let depth = 0; depth < 3 && texts.length; depth++) {
-    const i = pickOption(answer, texts);
+    let i = pickOption(answer, texts);
+    // A category ("Job Board") can open a submenu ("LinkedIn", "Indeed"): match it against every saved alternative, in order.
+    for (let a = 0; i === -1 && depth > 0 && a < alts.length; a++) i = pickOption(alts[a], texts);
     // Category menus ("Partial List (First 500 Entries)" / "All"): drill into All when nothing matches yet.
     const all = i === -1 ? texts.findIndex((t) => /^all$/i.test(t)) : -1;
-    const pick = all !== -1 ? all : i === -1 && depth > 0 && texts.length === 1 ? 0 : i;
+    const pick = all !== -1 ? all : i === -1 && depth > 0 && new Set(texts).size === 1 ? 0 : i;
     if (pick === -1) {
       await page.keyboard.press('Escape');
       return { ok: false, options: texts };
