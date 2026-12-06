@@ -1,0 +1,183 @@
+<title>Job Search Workflow Map</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: one horizontal track of five stations on top (the route a job takes), then two
+   worker lanes side by side (Claude Code | Codex), then the "waiting on you" queue. */
+:root {
+  --bg: #f6f7f9; --surface: #ffffff; --line: #d9dde5; --fg: #1b2230; --muted: #5d6779;
+  --claude: #b4531f; --claude-soft: #fbeee6; --codex: #0f6f63; --codex-soft: #e3f3f0;
+  --you: #6a3fb0; --you-soft: #efe8fa; --ok: #1d7a3e; --ok-soft: #e4f4e9; --skip: #7a8291; --skip-soft: #eceef2;
+  --display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --body: Inter, "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #12151b; --surface: #1b2029; --line: #2f3643; --fg: #e8ebf1; --muted: #9aa4b6;
+  --claude: #f0915c; --claude-soft: #3a2518; --codex: #5cc9b9; --codex-soft: #16312e;
+  --you: #b79af0; --you-soft: #2a2140; --ok: #6fd08f; --ok-soft: #17301f; --skip: #9aa2b1; --skip-soft: #262b35;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #12151b; --surface: #1b2029; --line: #2f3643; --fg: #e8ebf1; --muted: #9aa4b6;
+  --claude: #f0915c; --claude-soft: #3a2518; --codex: #5cc9b9; --codex-soft: #16312e;
+  --you: #b79af0; --you-soft: #2a2140; --ok: #6fd08f; --ok-soft: #17301f; --skip: #9aa2b1; --skip-soft: #262b35;
+  color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--fg); font: 15px/1.5 var(--body); }
+.wrap { max-width: 1080px; margin: 0 auto; padding-block: 28px 48px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 28px; }
+h1 { font: 600 26px/1.2 var(--display); margin: 0; text-wrap: balance }
+h2 { font: 600 17px/1.3 var(--display); margin: 0 }
+h3 { font: 600 12px/1.3 var(--body); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 }
+p { margin: 0 }
+.sub { color: var(--muted); margin-top: 6px }
+.num { font-variant-numeric: tabular-nums }
+
+/* Route */
+.route { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
+.stop { padding: 14px 14px 16px; border-left: 1px solid var(--line); position: relative; min-width: 0 }
+.stop:first-child { border-left: 0 }
+.stop .who { font: 600 11px/1 var(--body); letter-spacing: .06em; text-transform: uppercase }
+.stop .big { font: 600 28px/1.1 var(--display); margin-top: 8px }
+.stop .what { color: var(--muted); font-size: 13px; margin-top: 2px }
+.stop.c .who { color: var(--claude) } .stop.x .who { color: var(--codex) } .stop.y .who { color: var(--you) }
+.stop:not(:last-child)::after { content: "→"; position: absolute; right: -9px; top: 14px; width: 18px; text-align: center;
+  background: var(--surface); color: var(--muted); font-size: 13px; z-index: 1 }
+@media (max-width: 720px) {
+  .route { grid-template-columns: 1fr }
+  .stop { border-left: 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 64px 1fr; column-gap: 12px; align-items: center }
+  .stop:first-child { border-top: 0 }
+  .stop .who { grid-column: 2 } .stop .big { grid-row: 1 / span 2; margin: 0 } .stop .what { grid-column: 2 }
+  .stop:not(:last-child)::after { display: none }
+}
+
+/* Lanes */
+.lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start }
+@media (max-width: 760px) { .lanes { grid-template-columns: 1fr } }
+.lane { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0 }
+.lane > header { padding: 16px 18px; border-bottom: 1px solid var(--line) }
+.lane.c > header { background: var(--claude-soft) } .lane.x > header { background: var(--codex-soft) }
+.lane.c h2 { color: var(--claude) } .lane.x h2 { color: var(--codex) }
+.lane .now { margin-top: 4px; font-size: 14px }
+.block { padding: 14px 18px 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px }
+.block:first-of-type { border-top: 0 }
+ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px }
+li { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 10px; align-items: start }
+.pill { font: 600 11px/1 var(--body); padding: 5px 7px; border-radius: 999px; white-space: nowrap; margin-top: 2px }
+.pill.ok { background: var(--ok-soft); color: var(--ok) } .pill.skip { background: var(--skip-soft); color: var(--skip) }
+.pill.you { background: var(--you-soft); color: var(--you) }
+.job { font-weight: 600 } .role { color: var(--muted) } .note { color: var(--muted); font-size: 13px; overflow-wrap: anywhere }
+.empty { color: var(--muted); font-size: 14px }
+details summary { cursor: pointer; color: var(--muted); font-size: 14px }
+details summary:focus-visible { outline: 2px solid var(--you); outline-offset: 2px }
+details ul { margin-top: 10px }
+
+/* Waiting on you */
+.queue { background: var(--surface); border: 1px solid var(--line); border-radius: 10px }
+.queue > header { padding: 16px 18px; background: var(--you-soft); border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0 }
+.queue h2 { color: var(--you) }
+.q { padding: 14px 18px; border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); gap: 6px 20px }
+.q:first-of-type { border-top: 0 }
+@media (max-width: 720px) { .q { grid-template-columns: 1fr } }
+.q ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px }
+.q ol li { display: list-item }
+footer { color: var(--muted); font-size: 13px }
+</style>
+
+<div class="wrap">
+  <div>
+    <h1>Who is working on what</h1>
+    <p class="sub">Your job search runs as one loop between two tools. <span id="updated"></span></p>
+  </div>
+
+  <section class="route" aria-label="The route a job takes" id="route"></section>
+
+  <section class="lanes">
+    <article class="lane c">
+      <header><h2>Claude Code</h2><p class="now">Scans job boards, scores each job against your rules, and applies where it can. Runs at 8:47 AM, 12:47 PM and 4:47 PM.</p></header>
+      <div class="block"><h3>Scored today</h3><p id="c-sum"></p></div>
+      <div class="block"><h3>Skipped today</h3><div id="c-skip"></div></div>
+    </article>
+    <article class="lane x">
+      <header><h2>Codex</h2><p class="now">Finishes the forms Claude Code gets stopped on, and searches LinkedIn and Greenhouse for new jobs.</p></header>
+      <div class="block"><h3>Submitted today</h3><div id="x-done"></div></div>
+      <div class="block"><h3>Looked at and skipped</h3><div id="x-skip"></div></div>
+      <div class="block"><h3>LinkedIn and Greenhouse search</h3><p id="x-leads" class="empty"></p></div>
+    </article>
+  </section>
+
+  <section class="queue">
+    <header><h2>Waiting on your answers</h2><p class="now" id="q-sum"></p></header>
+    <div id="queue"></div>
+  </section>
+
+  <footer>Built from the shared repo: the tracker, the blocked list and the results log. Refreshed after each run.</footer>
+</div>
+
+<script>
+const D = /*DATA*/null;
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const c = D.counts;
+$('updated').textContent = 'Updated ' + D.updated + '.';
+
+const stops = [
+  ['c', 'Claude Code', c.scored, 'new jobs scored today'],
+  ['c', 'Claude Code', c.passed, 'scored 3.0 or higher'],
+  ['y', 'You', c.waiting, 'waiting on your answers'],
+  ['x', 'Codex', c.codexDone, 'submitted today'],
+  ['', 'All time', c.applied, 'applications sent'],
+];
+for (const [cls, who, n, what] of stops) {
+  const s = el('div', 'stop ' + cls);
+  s.append(el('div', 'who', who), el('div', 'big num', String(n)), el('div', 'what', what));
+  $('route').append(s);
+}
+
+function list(target, items, pill, pillText, noteOf, emptyText) {
+  if (!items.length) { target.append(el('p', 'empty', emptyText)); return; }
+  const ul = el('ul');
+  for (const it of items) {
+    const li = el('li');
+    const body = el('div');
+    const top = el('div');
+    top.append(el('span', 'job', it.company), el('span', 'role', ' · ' + it.role));
+    body.append(top);
+    const n = noteOf(it);
+    if (n) body.append(el('div', 'note', n));
+    li.append(el('span', 'pill ' + pill, pillText), body);
+    ul.append(li);
+  }
+  target.append(ul);
+}
+
+$('c-sum').textContent = c.scored
+  ? c.scored + ' new jobs scored. ' + c.passed + ' reached 3.0 or higher and moved on to apply.'
+  : 'No new jobs scored yet today.';
+if (D.claudeSkipped.length) {
+  const d = el('details'); d.append(el('summary', null, D.claudeSkipped.length + ' jobs skipped, with the reason for each'));
+  list(d, D.claudeSkipped, 'skip', 'Skipped', (j) => j.why, '');
+  $('c-skip').append(d);
+} else $('c-skip').append(el('p', 'empty', 'Nothing skipped today.'));
+
+list($('x-done'), D.codexDone, 'ok', 'Sent', (j) => j.pay ? 'Posted pay: ' + j.pay : '', 'Nothing submitted yet today.');
+list($('x-skip'), D.codexSkip, 'skip', 'Skipped', (j) => j.note, 'Nothing skipped.');
+$('x-leads').textContent = c.leads
+  ? c.leads + ' new job links logged for Claude Code to score.'
+  : 'No search results logged yet. They appear here once Codex pushes them.';
+
+$('q-sum').textContent = D.blocked.length
+  ? D.blocked.length + ' applications are filled in and stop on the questions below. Codex asks you each one as it gets there.'
+  : 'Nothing is waiting on you.';
+for (const j of D.blocked) {
+  const q = el('div', 'q');
+  const left = el('div');
+  left.append(el('div', 'job', j.company), el('div', 'role', j.role));
+  const right = el('div');
+  if (j.questions.length) { const ol = el('ol'); for (const t of j.questions) ol.append(el('li', null, t)); right.append(ol); }
+  else right.append(el('div', 'note', j.why || 'Needs a visible browser'));
+  q.append(left, right);
+  $('queue').append(q);
+}
+</script>
