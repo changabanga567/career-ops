@@ -132,6 +132,23 @@ export function applicationUrl(url) {
   return u.toString();
 }
 
+/**
+ * Greenhouse's own hosted form for a posting: boards whose public URL redirects to the
+ * employer's careers site (Stripe, Navan, …) still serve the plain form here.
+ * Null when the URL is not a Greenhouse board posting.
+ */
+export function greenhouseEmbedUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/(^|\.)greenhouse\.io$/.test(u.hostname)) return null;
+    const m = /^\/([^/]+)\/jobs\/(\d+)/.exec(u.pathname);
+    if (!m || m[1] === 'embed') return null;
+    return `https://job-boards.greenhouse.io/embed/job_app?for=${encodeURIComponent(m[1])}&token=${m[2]}`;
+  } catch {
+    return null;
+  }
+}
+
 /** Company slug from the board URL: job-boards.greenhouse.io/<slug>/jobs/…, jobs.lever.co/<slug>/…, jobs.ashbyhq.com/<slug>/… */
 export function boardSlug(url) {
   try {
@@ -589,6 +606,17 @@ export async function runAtsJob(browser, job, ctx) {
     await page.goto(applicationUrl(job.url), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
     await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
     await pause(1200, 1800);
+    // A board that redirects to the employer's own careers site hides the form
+    // from the field scanner; Greenhouse still serves it on the embed URL.
+    if (ctx.vendor === 'greenhouse' && !/(^|\.)greenhouse\.io$/.test(new URL(page.url()).hostname)) {
+      const embed = greenhouseEmbedUrl(job.url);
+      if (embed) {
+        ctx.say('  board redirected to the employer site; using the Greenhouse-hosted form');
+        await page.goto(embed, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT });
+        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+        await pause(1200, 1800);
+      }
+    }
     const landing = await page.locator('body').innerText().catch(() => '');
     if (ALREADY_RE.test(landing)) return { status: 'already_applied' };
     // Greenhouse sends a closed posting back to the board with ?error=true.

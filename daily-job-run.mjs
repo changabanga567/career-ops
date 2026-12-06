@@ -14,6 +14,10 @@
  *   5. TRACKER   Job-Tracker.csv in the same folder, rebuilt from
  *                data/applications.md every run
  *
+ * When the data root has a handoff/ folder (shared-repo workflow, see
+ * handoff-sync.mjs), the run starts by pulling the other workers' leads and
+ * results and ends by publishing the list of jobs it could not finish.
+ *
  * Settings live under `daily:` in config/auto-apply.yml. Submitting is opt-in
  * with --submit, the same flag auto-apply-workday.mjs takes; agents running
  * career-ops modes never add it (AGENTS.md → Ethical Use).
@@ -188,7 +192,7 @@ export function agentPrompt(lead, minScore) {
  *     `node -e` and never the apply or daily-run scripts;
  *   - file edits: only the user-data folders, never the code it runs.
  */
-export const AGENT_BLOCKED_SCRIPTS = ['auto-apply-workday.mjs', 'auto-apply-ats.mjs', 'daily-job-run.mjs'];
+export const AGENT_BLOCKED_SCRIPTS = ['auto-apply-workday.mjs', 'auto-apply-ats.mjs', 'daily-job-run.mjs', 'handoff-sync.mjs'];
 
 const AUTO_VENDORS = { workday: 'Workday', greenhouse: 'Greenhouse', lever: 'Lever', ashby: 'Ashby' };
 export const AGENT_WRITABLE = ['reports/**', 'output/**', 'data/**', 'jds/**', 'batch/tracker-additions/**', 'interview-prep/**', '//tmp/**'];
@@ -408,6 +412,10 @@ async function main() {
   const release = opts.dryRun ? () => {} : acquireLock();
   const summary = { at: new Date().toISOString(), since, scanned: false, evaluated: [], copied: [], applyExit: null };
   try {
+    // 0. Shared-repo workflow: take in the other workers' leads and results.
+    const handoff = !opts.dryRun && existsSync(join(DATA_ROOT, 'handoff'));
+    if (handoff) runNode('handoff-sync.mjs', ['in'], { label: 'Handoff: leads and results from the other workers' });
+
     // 1. Scan
     if (!opts.skipScan && !opts.dryRun) {
       scan(settings, since);
@@ -453,6 +461,9 @@ async function main() {
     // 5. Tracker spreadsheet (re-read: apply may have marked rows Applied)
     const tracker = writeTracker(exportDir, trackerRows(), exported.names, opts);
     if (tracker.path) console.log(`\nTracker: ${tracker.path} (${tracker.rows} jobs)`);
+
+    // 6. Publish what this run could not finish for the form finisher.
+    if (handoff) summary.handoffExit = runNode('handoff-sync.mjs', ['out'], { label: 'Handoff: blocked list, commit and push' });
   } finally {
     release();
     if (!opts.dryRun) {

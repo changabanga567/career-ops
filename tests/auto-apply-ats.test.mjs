@@ -2,7 +2,7 @@
 // the Greenhouse / Lever / Ashby driver (auto-apply-ats.mjs).
 
 import assert from 'assert/strict';
-import { applicationUrl, boardSlug, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
+import { applicationUrl, boardSlug, greenhouseEmbedUrl, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
 import { createResolver } from '../lib/workday-answers.mjs';
 import { pass, fail } from './helpers.mjs';
 
@@ -62,4 +62,12 @@ check('resolver: location, full legal name, start date, current employee', () =>
   assert.equal(resolve('Please provide the date you can start.').answer, 'Immediately');
   assert.equal(resolve('Are you currently an employee with Acme (applying as an internal candidate)?').answer, 'No');
   assert.equal(resolve('Are you a referral from a current employee?'), null, 'no referral answer configured');
+});
+
+check('greenhouseEmbedUrl builds the Greenhouse-hosted form URL for a board posting', () => {
+  assert.equal(greenhouseEmbedUrl('https://job-boards.greenhouse.io/stripe/jobs/8158082'), 'https://job-boards.greenhouse.io/embed/job_app?for=stripe&token=8158082');
+  assert.equal(greenhouseEmbedUrl('https://boards.greenhouse.io/acme/jobs/12?gh_src=x'), 'https://job-boards.greenhouse.io/embed/job_app?for=acme&token=12');
+  assert.equal(greenhouseEmbedUrl('https://job-boards.greenhouse.io/embed/job_app?for=acme&token=12'), null);
+  assert.equal(greenhouseEmbedUrl('https://jobs.lever.co/acme/abc'), null);
+  assert.equal(greenhouseEmbedUrl('not a url'), null);
 });
