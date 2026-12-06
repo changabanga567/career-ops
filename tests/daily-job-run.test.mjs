@@ -39,6 +39,18 @@ check('parsePipeline reads pending items only, with posted dates', () => {
   assert.equal(items[4].posted, null);
 });
 
+check('rankLeads remoteOnly: a remote lead tagged hybrid still reaches the JD check; plain hybrid is dropped', () => {
+  const items = [
+    { url: 'https://a.example/1', company: 'A', title: 'Project Coordinator (Remote)', location: 'Hybrid - Austin, TX', posted: null },
+    { url: 'https://a.example/2', company: 'B', title: 'Project Coordinator', location: 'Hybrid - Austin, TX', posted: null },
+    { url: 'https://a.example/3', company: 'C', title: 'Operations Analyst', location: 'Remote - US', posted: null },
+  ];
+  const { leads, dropped } = rankLeads(items, { today: '2026-12-06', remoteOnly: true });
+  assert.deepEqual(leads.map((l) => l.company).sort(), ['A', 'C']);
+  assert.equal(dropped.length, 1);
+  assert.match(dropped[0].why, /not remote/);
+});
+
 check('looksNonUs: U.S. markers win, unknown stays in', () => {
   assert.equal(looksNonUs('Paris, France'), true);
   assert.equal(looksNonUs('Warszawa'), true);
