@@ -71,7 +71,7 @@ function syncIn({ dryRun, useGit }) {
     git(['add', '-A']);
     if (git(['diff', '--cached', '--quiet'], { allowFail: true }).status !== 0 && !dryRun) git(['commit', '-q', '-m', 'Cloud session: local state before sync']);
     const pull = git(['pull', '--rebase', '-q', 'origin', 'main'], { allowFail: true });
-    if (pull.status !== 0) console.warn(`! pull failed, working from the local copy: ${(pull.stderr || '').trim().split('\n').slice(-1)[0]}`);
+    if (pull.status !== 0) throw Error(`Pull failed: ${(pull.stderr || '').trim().split('\n').slice(-1)[0]}`);
   }
 
   // 1. Leads
@@ -127,10 +127,10 @@ function syncOut({ dryRun, useGit, minScore }) {
   const daily = existsSync(settingsPath) ? (loadYaml(readFileSync(settingsPath, 'utf-8'))?.daily ?? {}) : {};
   const floor = minScore ?? Number(daily.min_score ?? 0);
   const today = localToday();
-  const jobs = blockedJobs(readLog(), trackerRows(), { today, minScore: floor });
+  const jobs = blockedJobs(readLog(), trackerRows(), { today, maxAgeDays: 14, minScore: floor });
   const text = renderBlocked(jobs, { today, linkFor: (u) => greenhouseEmbedUrl(u) ?? u });
   const path = join(DATA_ROOT, 'handoff', 'blocked.md');
-  console.log(`Blocked list: ${jobs.length} job(s) (${jobs.filter((j) => !j.needsPerson).length} code/CAPTCHA only, ${jobs.filter((j) => j.needsPerson).length} need Ebaad's answers)`);
+  console.log(`Blocked list: ${jobs.length} job(s) (${jobs.filter((j) => !j.needsPerson).length} manual checks, ${jobs.filter((j) => j.needsPerson).length} need Ebaad's answers)`);
   if (dryRun) return { blocked: jobs.length };
   mkdirSync(dirname(path), { recursive: true });
   // Same list, different day: keep the file byte-identical so the repo stays quiet.
@@ -141,6 +141,7 @@ function syncOut({ dryRun, useGit, minScore }) {
     if (git(['diff', '--cached', '--quiet'], { allowFail: true }).status !== 0) {
       git(['commit', '-q', '-m', `Cloud session run ${today}: tracker, reports and blocked list`]);
       const push = git(['-c', 'push.negotiate=true', 'push', '-q', 'origin', 'HEAD:main'], { allowFail: true });
+      if (push.status !== 0) process.exitCode = 1;
       console.log(push.status === 0 ? 'Pushed to origin/main' : `! push failed: ${(push.stderr || '').trim().split('\n').slice(-1)[0]}`);
     } else {
       console.log('Nothing to commit');

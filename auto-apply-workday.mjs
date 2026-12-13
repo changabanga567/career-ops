@@ -24,6 +24,9 @@
  *   screenshots/           Review-page and confirmation screenshots
  */
 
+import { realpathSync } from 'node:fs';
+import { challengeVisible } from './lib/fit.mjs';
+import { selectQueue, reviewed, salaryChoice, postingKey } from './lib/application-queue.mjs';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { spawnSync } from 'child_process';
@@ -241,6 +244,7 @@ function resolveJobPdf(job) {
   if (job.pdf) {
     const abs = resolve(DATA_ROOT, job.pdf);
     if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`resume PDF not found: ${job.pdf}`);
+    if (/(^|[\\/])old-cv-2026-12-05([\\/]|$)/i.test(abs) || /(^|[\\/])old-cv-2026-12-05([\\/]|$)/i.test(realpathSync(abs))) throw Error('Archived resume blocked');
     return abs;
   }
   if (job.report) {
@@ -356,7 +360,7 @@ function trackerJobs(opts) {
   if (!existsSync(trackerPath)) throw new Error(`tracker not found: ${trackerPath}`);
   const { jobs, skipped } = selectTrackerJobs(readFileSync(trackerPath, 'utf-8'), { reportUrl, findPdf: (n) => findReportPdf(n) }, { minScore: opts.minScore });
   for (const s of skipped) console.log(`  skip ${s}`);
-  return opts.limit ? jobs.slice(0, opts.limit) : jobs;
+  return selectQueue(DATA_ROOT, jobs, opts);
 }
 
 function credentials(profile, config) {
@@ -369,14 +373,7 @@ function credentials(profile, config) {
 
 // ── Log ──────────────────────────────────────────────────────────────
 
-function urlKey(url) {
-  try {
-    const u = new URL(url);
-    return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/(apply|login)(\/.*)?$/i, '').replace(/\/$/, '')}`;
-  } catch {
-    return url;
-  }
-}
+function urlKey(url) { return postingKey(url); }
 
 function alreadySubmitted(url) {
   if (!existsSync(LOG_PATH)) return false;
@@ -1349,6 +1346,10 @@ async function fillPage(page, ctx) {
     const fields = await page.evaluate(scanFieldsInPage);
     for (const field of fields) {
       if (field.kind === 'file' || field.kind === 'unknown') continue;
+      if (salaryChoice(field) && ctx.resolve(field.label)?.source !== 'reviewed') {
+        if (pass === 1 && (field.required || field.value)) unanswered.push(field);
+        continue;
+      }
       if (field.value && field.kind === 'date') {
         const mine = ctx.resolve(field.label);
         const d = mine?.answer ? String(mine.answer).split(ALTERNATIVES).map((c) => parseDate(c.trim())).find(Boolean) ?? null : null;
@@ -1606,7 +1607,8 @@ async function runJob(browser, job, ctx) {
           ctx.say(`  ✋ review guard blocked Submit: ${guardIssues.join(' · ')}`);
           return { status: 'review_blocked', errors: guardIssues, screenshot: await screenshot(page, job.url, 'review-blocked') };
         }
-        await submit.click({ force: true });
+        if (await challengeVisible(page)) return {status:'captcha',errors:['Human verification before submit'],screenshot:await screenshot(page,job.url,'captcha')};
+        await submit.click();
         await settle(page);
         for (let t = 0; t < 20; t++) {
           if (CONFIRM_RE.test(await pageText(page)) || (await visible(page.locator(aid('congratulationsPopup'))))) {
@@ -1753,17 +1755,14 @@ async function main() {
       summary.push({ url: job.url, status: 'below_pay_floor' });
       return;
     }
-    // Range-only salary questions take the range holding the JD's posted pay (user rule, 2026-10-26).
-    // No posted pay: aim range-only questions just above the candidate's stated floor (user rule, 2026-11-01).
-    const unpostedFloor = posted ? null : payFloor(profile, reportIsRemote(DATA_ROOT, job.report));
-    const salaryTarget = posted?.target ?? (unpostedFloor ? Math.round(unpostedFloor * 1.06) : null);
+    const salaryTarget = null; // Salary menus require a reviewed answer.
     const jctx = { ...ctx, say, employer: job.company || tag, salaryTarget, facts: ctx.facts && { ...ctx.facts, salaryTarget } };
-    if (salaryTarget) say(`  ${posted ? 'JD pay midpoint' : 'no posted pay; floor-based target'} ${salaryTarget} (used only for range-only salary questions)`);
     // data/auto-apply/job-answers/{report}-*.yml: answers for this job only, checked before config/auto-apply.yml.
     const jobAnswers = jobAnswerRules(job.report);
     if (jobAnswers.length) say(`  ${jobAnswers.length} job-specific answer(s) loaded`);
     const jconfig = jobAnswers.length ? { ...config, questions: [...jobAnswers, ...(config.questions ?? [])] } : config;
-    jctx.refreshResolver = () => { jctx.resolve = createResolver({ config: jconfig, profile, learned: jctx.learned, employer: jctx.employer, education: jctx.education, salaryTarget }); };
+    jctx.reviewedAnswers = reviewed(DATA_ROOT, job);
+    jctx.refreshResolver = () => { jctx.resolve = createResolver({ config: jconfig, profile, reviewedAnswers: jctx.reviewedAnswers, learned: jctx.learned, employer: jctx.employer, education: jctx.education, salaryTarget }); };
     jctx.refreshResolver();
     let result = await runJob(browser, job, jctx);
     // A draft reopened after a Workday error page can keep Save disabled for the rest of that
@@ -1773,10 +1772,10 @@ async function main() {
       await pause(3000, 5000);
       result = await runJob(browser, job, jctx);
     }
+    logResult({ url: job.url, report: job.report ?? null, pdf: job.pdfPath, ...result });
     if (result.status === 'submitted' && job.report) result.tracker = markApplied(job.report, result.screenshot);
     if (result.status === 'closed' && job.report) result.tracker = markClosed(job.report);
     if (result.status === 'unavailable' && job.report) result.tracker = markUnavailable(job.report);
-    logResult({ url: job.url, report: job.report ?? null, pdf: job.pdfPath, ...result });
     summary.push({ url: job.url, ...result });
     say(`  → ${result.status}${result.questions ? `: ${result.questions.join(' · ')}` : ''}${result.errors?.length ? `: ${result.errors.join(' · ')}` : ''}`);
     if (result.tracker) say(`  ${result.tracker}`);
@@ -1806,7 +1805,7 @@ if (isMainModule(import.meta.url)) {
 }
 
 export {
-  normalizeLabel, urlKey, runJob, authenticate, fillPage, startApplication, settle,
+  jobAnswerRules, normalizeLabel, urlKey, runJob, authenticate, fillPage, startApplication, settle,
   loadEnv, readYamlFile, readLearned, saveLearned, resolveJobPdf, reportUrl, alreadySubmitted, botBlocked, logResult, screenshot,
   markApplied, markClosed, tick, pause, CONFIG_PATH, DATA_ROOT, CODE_ROOT, CONFIRM_RE, ALREADY_RE,
 };

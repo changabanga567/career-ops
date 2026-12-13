@@ -1,0 +1,86 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Application inbox</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#162f35;font:16px/1.5 system-ui}header{background:#103337;color:white;padding:30px 5%}main,header div{max-width:920px;margin:auto}main{padding:20px 14px}h1{font-size:clamp(28px,5vw,43px);margin:4px 0;letter-spacing:-1.5px}small{color:#94e8c9;font-weight:700;letter-spacing:2px}button,.btn,input,textarea,select{font:inherit;border:1px solid #cad5d3;border-radius:8px;background:white;color:inherit;padding:9px 13px}button,.btn{cursor:pointer;font-weight:600;font-size:14px}button:hover,.btn:hover{border-color:#008569}#save{background:#106655;color:white;border-color:#106655}nav{position:sticky;top:0;background:#f4f6f5;padding:10px 0;z-index:1}section,nav div{display:flex;flex-wrap:wrap;align-items:center;gap:8px}#search{flex:1;min-width:120px}details{margin:10px 0;border:1px solid #d8dfdd;border-radius:13px;background:white;padding:18px}summary{cursor:pointer;font-weight:650}span{float:right;font-size:13px;color:#136857;background:#def5eb;padding:3px 9px;border-radius:14px}p,#count{color:#486066;font-size:14px}label.q{display:block;padding:14px 0;border-top:1px solid #e8eeee;overflow-wrap:anywhere}textarea,select{display:block;margin-top:9px;width:100%;background:#f9fbfa}textarea{resize:vertical}summary p{margin:3px 0 0}#count{margin:6px 0}details[open] summary{margin-bottom:14px}button:focus-visible,input:focus,select:focus,textarea:focus{outline:2px solid #008569} 
+</style><header><div><small>CAREER OPS &nbsp; / &nbsp; OFFLINE</small><h1>Application inbox</h1><div id="stats"></div></div></header>
+<main><section><label class="btn">Load blocked.md<input hidden type="file" id="load"></label><label class="btn">Restore answers<input hidden type="file" id="restore"></label></section>
+<p>Review each draft before using it. Evidence notes stay private. Leave anything uncertain blank. Export before closing and restore your last export before editing again. No applications are sent from this page.</p>
+<nav><div><input placeholder="Search jobs or questions" aria-label="Search" id="search"><select id="view" style="width:auto;margin:0" aria-label="Filter"><option>All</option><option>Drafts</option><option>Check fit</option><option>Unfinished</option><option>Answered</option><option>Manual</option></select><button id="save">Export answers</button></div><div id="count" role="status"></div></nav><div id="list"></div></main>
+<script>
+const $=id=>document.getElementById(id);
+function parse(md){
+ const jobs=[];let j;
+ for(const line of md.split(/\r?\n/)){
+ const m=line.match(/^\d+\. #(\d+) (.*)$/);
+ if(m){j={report:+m[1],name:m[2],qs:[]};jobs.push(j);continue}
+ if(!j)continue;
+ const t=line.trim();
+ if(t.startsWith('https://'))j.url=t;
+ if(t.startsWith('ASK EBAAD: ')){const q=t.slice('ASK EBAAD: '.length).trim();if(q&&!j.qs.includes(q))j.qs.push(q)}
+ if(t.startsWith('Blocked by:'))j.reason=t.slice(11);
+ }
+ return jobs.filter(j=>j.url).sort((a,b)=>(a.qs.length||999)-(b.qs.length||999)||b.report-a.report)
+}
+const bank=[];
+function draft(j,q){
+ const row=bank.find(([p,a,n,r])=>(!r||r===j.report)&&new RegExp(p,'i').test(q));
+ if(row)return {answer:row[1],note:row[2]};
+ if(/^why (are you interested in (working at|joining)|do you want to work (at|for)) [\w .&'-]+\??$/i.test(q)&&!q.includes('Select')){
+ const role=j.name.split(' — ')[1]||'';
+ const past=bank.find(x=>x[0]==='^Give an overview of the recurring reports');
+ if(past&&/analyst|reporting|business intelligence/i.test(role))return {answer:'What draws me to the '+role+' role is the chance to turn reporting into decisions. '+past[1].split('. ').slice(0,2).join('. ')+'.',note:past[2]+' · Add a company-specific detail.'};
+ }
+ return null;
+}
+function risk(j){
+ const all=j.qs.join(' ');
+ if(/security clearance|government clearance/i.test(all))return 'Check clearance requirements before spending time on this form.';
+ if(/cover letter \(required\)/i.test(all))return 'Required cover letter conflicts with your settings.';
+ if(/enterprise SaaS|SSO \(SAML|healthcare supply chain problem|promotional medical education/i.test(all))return 'Specialized experience needs confirmation. General project experience alone does not establish it.';
+ if(/travel|eastern business hours|flexible schedule|outside employment|contractual restrictions/i.test(all))return 'Check schedule, travel or employment restrictions first.';
+ return '';
+}
+const suggested=j=>j.qs.filter(q=>draft(j,q)&&!answers.has(key(j,q))).length;
+let jobs=parse(''),answers=new Map(),dirty=false;
+const key=(j,q)=>JSON.stringify([j.report,j.url,q]);
+const done=j=>j.qs.filter(q=>answers.has(key(j,q))).length;
+function update(){
+ let full=0,total=0,n=0,manual=0,available=0;
+ for(const j of jobs){available+=suggested(j);const k=done(j);total+=j.qs.length;n+=k;if(!j.qs.length)manual++;else if(k===j.qs.length)full++;
+ if(j.badge)j.badge.textContent=!j.qs.length?'Manual':k===j.qs.length?'Answered':k+' / '+j.qs.length}
+ $('stats').textContent=(jobs.length-manual)+' forms   ·   '+full+' answered   ·   '+manual+' manual checks   ·   '+available+' drafts available';
+ $('count').textContent=n+' of '+total+' questions answered here  ·  '+answers.size+' saved answers in export'+(dirty?'  ·  Unsaved changes':'');
+}
+function node(p,tag,t){const e=document.createElement(tag);e.textContent=t||'';p.append(e);return e}
+function draw(){
+ $('list').replaceChildren();let shown=0;
+ for(const j of [...jobs].sort((a,b)=>Number(!a.qs.length)-Number(!b.qs.length)||Number(!!risk(a))-Number(!!risk(b))||(a.qs.length-suggested(a))-(b.qs.length-suggested(b))||a.qs.length-b.qs.length)){
+ const state=!j.qs.length?'Manual':done(j)===j.qs.length?'Answered':'Unfinished';
+ const filter=$('view').value;
+ if((filter==='Drafts'?!suggested(j):filter==='Check fit'?!risk(j):filter!=='All'&&filter!==state)||![j.report,j.name,...j.qs].join(' ').toLowerCase().includes($('search').value.toLowerCase()))continue;
+ const d=node($('list'),'details'),s=node(d,'summary');j.badge=node(s,'span');s.append('#'+j.report+'   '+j.name);if(!shown++)d.open=true;
+ if(risk(j))node(s,'p',risk(j)).style.color='#924619';
+ if(suggested(j))node(s,'p',suggested(j)+' suggested answers to review');
+ if(!j.qs.length && /^https:\/\//.test(j.url)){const a=node(d,'a','Open employer form');a.href=j.url;a.target='_blank';a.rel='noopener noreferrer'}
+ if(!j.qs.length)node(d,'p',(j.reason||'Manual check')+'. Verify receipt before attempting again.');
+ for(const q of j.qs){
+ const l=node(d,'label');l.className='q';const m=q.match(/ \[options: (.*)\]$/);l.append(m?q.slice(0,m.index):q);
+ const id=key(j,q),old=answers.get(id)?.answer||'';
+ let e;
+ if(m&&/^(yes \/ no|no \/ yes)$/i.test(m[1])){e=node(l,'select');e.add(new Option('Choose…',''));for(const opt of m[1].split(' / '))e.add(new Option(opt,opt))}
+ else{if(m)node(l,'p','Choices shown by the form · '+m[1]);e=node(l,'textarea');e.rows=2;e.placeholder=m?'Enter the exact option':'Your answer'}
+ e.value=old;e.oninput=()=>{dirty=true;const answer=e.value.replace(/\s+/g,' ').trim();if(answer)answers.set(id,{report:j.report,url:j.url,question:q,answer,savedAt:new Date().toISOString()});else answers.delete(id);update()}
+ const proposal=draft(j,q);
+ if(proposal){
+ const box=node(d,'aside');box.style.cssText='padding:14px;background:#edf7f3;border-radius:10px;margin-bottom:16px';
+ node(box,'strong','Suggested answer');node(box,'div',proposal.answer);node(box,'p',proposal.note);
+ const use=node(box,'button','Use draft');use.onclick=()=>{if(e.value&&e.value!==proposal.answer&&!confirm('Replace your current answer?'))return;e.value=proposal.answer;e.oninput();use.textContent='Added · edit above';e.focus()};
+ }
+ }}
+ if(!shown)node($('list'),'p','No matching jobs.');update()
+}
+$('load').onchange=async e=>{const data=parse(await e.target.files[0].text());if(!data.length)return alert('No jobs found in this file.');jobs=data;draw()};
+$('restore').onchange=async e=>{try{const doc=JSON.parse(await e.target.files[0].text());if(doc.version!==1||!Array.isArray(doc.answers))throw Error();const next=new Map(doc.answers.map(a=>[key(a,a.question),a]));if(dirty&&!confirm('Replace unsaved answers?'))return;answers=next;dirty=false;draw()}catch{alert('Use a reviewed.json export.')}};
+$('save').onclick=()=>{const a=document.createElement('a');a.download='reviewed.json';a.href=URL.createObjectURL(new Blob([JSON.stringify({version:1,answers:[...answers.values()]},null,2)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);dirty=false;update()};
+$('search').oninput=draw;$('view').onchange=draw;window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};draw()
+</script></html>

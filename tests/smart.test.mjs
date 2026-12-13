@@ -1,0 +1,17 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {screen,shortlist,decision,challengeVisible,trackerFit} from '../lib/fit.mjs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+const pass={usRemote:true,texas:true,officeDays:0,employment:'full-time salary',maxBase:95000,minYears:7,clearance:false,seniorExecutive:false,gaps:[],locationQuote:'Remote within the United States',payQuote:'Base salary $70K–$95k'};
+const check=f=>decision('FIT: '+JSON.stringify({...pass,...f})+'\nRESULT: tailored 123 OK').why;
+test('avoids title false positives',()=>{for(const title of ['Contract Manager','Contract Specialist','Assistant to the Director','Project Manager (No clearance required)'])assert.deepEqual(screen({title}).why,[])});
+test('employment and level exclusions',()=>{for(const title of ['Project Manager (Contract)','Coordinator - Part Time','VP Operations','Temporary Assistant','IT Analyst - TS/SCI','Specialist - 6 month contract','Senior Director of Delivery'])assert.ok(screen({title}).why.length,title)});
+test('employer normalization',()=>{for(const company of ['Amazon.com, Inc.','The Home Depot','Capital One Financial Corporation'])assert.ok(screen({company}).why.length);assert.equal(screen({company:'Amazon Conservation Association'}).why.length,0)});
+test('rank transferable work and retain mixed remote tags',()=>{const {good,bad}=shortlist([{title:'Sales Executive',age:1},{title:'Implementation Project Manager',age:4},{title:'Program Analyst',age:15},{title:'Technical Analyst',location:'Hybrid / Remote'},{title:'PM',location:'Remote CA only'}],14);assert.equal(good[0].title,'Implementation Project Manager');assert.equal(good.length,3);assert.equal(bad.length,2)});
+test('7 years and annual $50k inclusive',()=>{assert.deepEqual(check({}),[]);assert.deepEqual(check({maxBase:50000,payQuote:'Annual base $42,000 - $50,000'}),[])});
+test('unknowns and conflicts trigger review',()=>{for(const change of [{officeDays:1},{minYears:8},{clearance:true},{maxBase:null},{texas:false},{seniorExecutive:true},{gaps:['requires SaaS']},{employment:'contract'},{maxBase:49000,payQuote:'$49,000'},{payQuote:'$95,000 per hour'},{locationQuote:'Only on site'},{maxBase:105000}])assert.ok(check(change).length,JSON.stringify(change))});
+test('missing or repeated verdicts are held',()=>{for(const out of ['','FIT: bad','FIT: {}\nFIT: {}'])assert.ok(decision(out).why.length)});
+test('tracker holds survive alternate link for same report',t=>{const root=mkdtempSync(join(tmpdir(),'fit-'));t.after(()=>rmSync(root,{recursive:true,force:true}));const d=join(root,'data','auto-apply');mkdirSync(d,{recursive:true});writeFileSync(join(d,'fit-checks.json'),JSON.stringify([{url:'first',report:45,why:['pay']} ]));assert.deepEqual(trackerFit(root,{report:'045',url:'second'}).why,['pay']);assert.deepEqual(trackerFit(root,{report:'046',url:'third'}).why,[])});
+test('challenge handoff never clicks',async()=>{for(const count of [0,1])assert.equal(await challengeVisible({locator:()=>({count:async()=>count})}),!!count)});

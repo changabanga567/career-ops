@@ -20,6 +20,8 @@
  * running career-ops modes never add it on their own (AGENTS.md → Ethical Use).
  */
 
+import { challengeVisible } from './lib/fit.mjs';
+import { selectQueue, reviewed, salaryChoice } from './lib/application-queue.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'fs';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
@@ -34,7 +36,7 @@ import { keepJobsWithOrderedResumes } from './lib/resume-text-order.mjs';
 import { parseCvExperience } from './lib/workday-answers.mjs';
 import { createResolver, isAgreementLabel, isOptInLabel, ALTERNATIVES, normalizeLabel, parseCvEducation, pickOption, reportPayTarget } from './lib/workday-answers.mjs';
 import {
-  alreadySubmitted, botBlocked, blacklistHit, findReportPdf, loadEnv, logResult, markApplied, markClosed, parseBatchFile, parseBlacklist,
+  jobAnswerRules, alreadySubmitted, botBlocked, blacklistHit, findReportPdf, loadEnv, logResult, markApplied, markClosed, parseBatchFile, parseBlacklist,
   pause, readLearned, readYamlFile, reportUrl, resolveJobPdf, saveLearned, screenshot, selectTrackerJobs, tick,
   CONFIG_PATH, CONFIRM_RE, ALREADY_RE, DATA_ROOT,
 } from './auto-apply-workday.mjs';
@@ -488,12 +490,17 @@ async function fillForm(page, ctx) {
       if (field.kind === 'file' || !field.label) continue;
       const id = `${field.kind}:${normalizeLabel(field.label)}`;
       let hit = answerFor(field, ctx);
+      if (salaryChoice(field) && hit?.source !== 'reviewed') {
+        if ((field.required || field.value) && !unanswered.some(q => q === field.label || q.startsWith(field.label+' [options: ')))
+          unanswered.push(field.options.length ? field.label + ' [options: ' + field.options.join(' / ') + ']' : field.label);
+        continue;
+      }
       if (!hit) {
-        if (field.required && !field.value && !unanswered.some((u) => u.startsWith(field.label))) unanswered.push(field.label);
+        if (field.required && !field.value && !unanswered.some((u) => (u === field.label || u.startsWith(field.label+' [options: ')))) unanswered.push(field.options.length ? field.label + ' [options: ' + field.options.join(' / ') + ']' : field.label);
         continue;
       }
       if (hit.source === 'skip' || !hit.answer) {
-        if (field.required && !field.value && !unanswered.some((u) => u.startsWith(field.label))) unanswered.push(field.label);
+        if (field.required && !field.value && !unanswered.some((u) => (u === field.label || u.startsWith(field.label+' [options: ')))) unanswered.push(field.options.length ? field.label + ' [options: ' + field.options.join(' / ') + ']' : field.label);
         continue;
       }
       field.key = hit.key;
@@ -502,16 +509,16 @@ async function fillForm(page, ctx) {
       if (field.value && ['text', 'textarea'].includes(field.kind) && normalizeLabel(field.value) === normalizeLabel(alternatives(hit.answer)[0])) { done.add(id); continue; }
       let ok = await applyField(page, field, hit.answer, ctx).catch((err) => { ctx.say(`  ! ${field.label.slice(0, 60)}: ${err.message.split('\n')[0]}`); return false; });
       // A long legal statement can trip a narrower rule ("…may be terminated…"); it is still a statement to acknowledge.
-      if (!ok && hit.source !== 'agreement' && isAgreementLabel(field.label) && ctx.config.behavior?.accept_agreements !== false) {
+      if (!ok && hit.source !== 'reviewed' && hit.source !== 'agreement' && isAgreementLabel(field.label) && ctx.config.behavior?.accept_agreements !== false) {
         hit = { answer: field.kind === 'checkbox' ? 'Yes' : AFFIRM, source: 'agreement', key: 'agreement' };
         ok = await applyField(page, field, hit.answer, ctx).catch(() => false);
       }
       if (ok) {
         if (!done.has(id)) ctx.say(`  ${field.label.slice(0, 70)} → ${alternatives(hit.answer)[0].slice(0, 60)}`);
         done.add(id);
-        const i = unanswered.findIndex((u) => u.startsWith(field.label));
+        const i = unanswered.findIndex((u) => (u === field.label || u.startsWith(field.label+' [options: ')));
         if (i !== -1) unanswered.splice(i, 1);
-      } else if (field.required && !unanswered.some((u) => u.startsWith(field.label))) {
+      } else if (field.required && !unanswered.some((u) => (u === field.label || u.startsWith(field.label+' [options: ')))) {
         unanswered.push(field.options.length ? `${field.label} [options: ${field.options.slice(0, 8).join(' / ')}]` : field.label);
       }
       await pause(120, 300);
@@ -671,6 +678,7 @@ export async function runAtsJob(browser, job, ctx) {
     const submit = await findSubmit(page);
     if (!submit) return { status: 'error', errors: ['no Submit button found'], screenshot: await screenshot(page, job.url, 'error') };
     await submit.scrollIntoViewIfNeeded().catch(() => {});
+    if (await challengeVisible(page)) return {status:'captcha',errors:['Human verification before submit'],screenshot:await screenshot(page,job.url,'captcha')};
     await submit.click();
     let outcome = await waitOutcome(page);
     if (outcome === 'code') {
@@ -678,6 +686,7 @@ export async function runAtsJob(browser, job, ctx) {
       if (!code) return { status: 'needs_code', errors: ['no security code arrived in time'], screenshot: await screenshot(page, job.url, 'needs-code') };
       if (!(await enterCode(page, code))) return { status: 'error', errors: ['could not find the security-code boxes'], screenshot: await screenshot(page, job.url, 'error') };
       const again = await findSubmit(page);
+      if (await challengeVisible(page)) return {status:'captcha',errors:['Verify the existing attempt before retrying'],screenshot:await screenshot(page,job.url,'captcha')};
       if (again) await again.click().catch(() => {});
       outcome = await waitOutcome(page);
     }
@@ -697,7 +706,7 @@ function trackerJobs(opts) {
   if (!existsSync(trackerPath)) throw new Error(`tracker not found: ${trackerPath}`);
   const { jobs, skipped } = selectTrackerJobs(readFileSync(trackerPath, 'utf-8'), { reportUrl, findPdf: (n) => findReportPdf(n) }, { minScore: opts.minScore, accept: isAtsUrl });
   for (const s of skipped) console.log(`  skip ${s}`);
-  return opts.limit ? jobs.slice(0, opts.limit) : jobs;
+  return selectQueue(DATA_ROOT, jobs, opts);
 }
 
 function readAnswersFile(path) {
@@ -819,16 +828,17 @@ async function main() {
       // Resume only: the candidate does not send cover letters (2026-10-25).
       coverPath: null,
     };
-    // Range-only salary questions take the range holding the JD's posted pay (user rule, 2026-10-26).
-    jctx.salaryTarget = reportPayTarget(DATA_ROOT, job.report);
+    jctx.salaryTarget = null;
+    const jobConfig = { ...runConfig, questions: [...jobAnswerRules(job.report), ...runConfig.questions] };
     if (jctx.facts) jctx.facts = { ...jctx.facts, salaryTarget: jctx.salaryTarget };
-    jctx.refreshResolver = () => { jctx.resolve = createResolver({ config: runConfig, profile, learned: jctx.learned, employer: jctx.employer, education: jctx.education, salaryTarget: jctx.salaryTarget }); };
+    jctx.reviewedAnswers = reviewed(DATA_ROOT, job);
+    jctx.refreshResolver = () => { jctx.resolve = createResolver({ config: jobConfig, profile, reviewedAnswers: jctx.reviewedAnswers, learned: jctx.learned, employer: jctx.employer, education: jctx.education, salaryTarget: jctx.salaryTarget }); };
     jctx.refreshResolver();
     const result = await runAtsJob(browser, job, jctx);
     const via = { greenhouse: 'Greenhouse', lever: 'Lever', ashby: 'Ashby' }[jctx.vendor];
+    logResult({ url: job.url, report: job.report ?? null, pdf: job.pdfPath, vendor: jctx.vendor, ...result });
     if (result.status === 'submitted' && job.report) result.tracker = markApplied(job.report, result.screenshot, via);
     if (result.status === 'closed' && job.report) result.tracker = markClosed(job.report);
-    logResult({ url: job.url, report: job.report ?? null, pdf: job.pdfPath, vendor: jctx.vendor, ...result });
     summary.push({ url: job.url, ...result });
     say(`  → ${result.status}${result.questions ? `: ${result.questions.join(' · ')}` : ''}${result.errors?.length ? `: ${result.errors.join(' · ')}` : ''}`);
     if (result.tracker) say(`  ${result.tracker}`);

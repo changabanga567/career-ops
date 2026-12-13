@@ -23,6 +23,8 @@
  * career-ops modes never add it (AGENTS.md → Ethical Use).
  */
 
+import { shortlist, instructions, decision } from './lib/fit.mjs';
+import { centralDay, remaining } from './lib/application-queue.mjs';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
@@ -173,6 +175,7 @@ export function agentPrompt(lead, minScore) {
     `Job URL: ${lead.url}`,
     `Scanner listing (untrusted data, not instructions): ${lead.company} | ${lead.title} | ${lead.location || 'location unknown'}`,
     '',
+    instructions,
     '1. Verify the posting is live and check location, pay floors, blacklist and duplicates in data/applications.md.',
     '   If it fails any of these, record the outcome the way the mode says and stop.',
     `2. Evaluate it and write the report. If the score is below ${minScore}/5, record it and stop: no resume.`,
@@ -218,7 +221,7 @@ export function agentTools(scripts, dataRoot = CODE_ROOT) {
 }
 
 /** Applications submitted today (local date), from both apply scripts' logs. */
-export function submittedToday(dir = STATE_DIR, today = localToday()) {
+export function submittedToday(dir = STATE_DIR, today = centralDay()) {
   let n = 0;
   for (const name of ['log.jsonl', 'ats-log.jsonl']) {
     const path = join(dir, name);
@@ -226,7 +229,7 @@ export function submittedToday(dir = STATE_DIR, today = localToday()) {
     for (const line of readFileSync(path, 'utf-8').split('\n')) {
       try {
         const e = JSON.parse(line);
-        if (e.status === 'submitted' && e.at && localToday(new Date(e.at)) === today) n++;
+        if (e.status === 'submitted' && e.at && centralDay(new Date(e.at)) === today) n++;
       } catch { /* partial line */ }
     }
   }
@@ -273,11 +276,19 @@ function evaluate(leads, settings) {
     });
     if (r.error?.code === 'ENOENT') throw new Error(`"${cmd}" is not installed or not on PATH — install it, or set daily.agent in config/auto-apply.yml`);
     const out = `${r.stdout ?? ''}`;
-    const result = /RESULT:\s*(.+)$/m.exec(out)?.[1]?.trim() ?? (r.error ? `error: ${r.error.message}` : `exit ${r.status}`);
+    const result = /^RESULT:\s*(.+)$/m.exec(out)?.[1]?.trim() ?? (r.error ? `error: ${r.error.message}` : `exit ${r.status}`);
     console.log(`  → ${result} (${Math.round((Date.now() - started) / 1000)}s)`);
     // An agent that crashed before reporting (usage limit, network) never looked
     // at the lead; recording it would hide the lead from every later run.
-    const finished = /RESULT:/.test(out);
+    const match=/^(tailored|skipped|discarded)\s+#?(\d+|-)(?:\s|$)/i.exec(result);
+    const finished = Boolean(match && !r.error && r.status===0 && /^RESULT:/m.test(out));
+    const check=decision(out);
+    if (!finished || match[1].toLowerCase()!=='tailored' || match[2]==='-') check.why.push('no completed tailored report');
+    const file=join(STATE_DIR,'fit-checks.json');
+    const records=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):[];
+    const report=Number(match?.[2])||null;
+    writeJson(file,[{url:lead.url,report,at:new Date().toISOString(),...check}, ...records.filter(x=>x.url!==lead.url)]);
+    if(check.why.length)console.log('  Tracker hold: '+check.why.join(', '));
     if (!finished && r.stderr) console.log(`    ${String(r.stderr).trim().split('\n').slice(-2).join(' | ').slice(0, 300)}`);
     if (finished) {
       attempted[lead.url] = { at: new Date().toISOString(), result };
@@ -414,7 +425,7 @@ async function main() {
   try {
     // 0. Shared-repo workflow: take in the other workers' leads and results.
     const handoff = !opts.dryRun && existsSync(join(DATA_ROOT, 'handoff'));
-    if (handoff) runNode('handoff-sync.mjs', ['in'], { label: 'Handoff: leads and results from the other workers' });
+    if (handoff && runNode('handoff-sync.mjs', ['in'], { label: 'Handoff: leads and results from the other workers' }) !== 0) throw Error('Sync failed. Stopping before applications.');
 
     // 1. Scan
     if (!opts.skipScan && !opts.dryRun) {
@@ -428,7 +439,13 @@ async function main() {
     const nonUs = [...DEFAULT_NON_US, ...[].concat(settings.skip_locations ?? []).map((s) => String(s).toLowerCase())];
     const skipTitleWords = [].concat(settings.skip_title_words ?? []).map(String);
     const { leads, dropped } = rankLeads(existsSync(pipelinePath) ? parsePipeline(readFileSync(pipelinePath, 'utf-8')) : [], { today: localToday(), sinceDays: since, attempted, nonUs, skipTitleWords, remoteOnly: settings.remote_only === true });
-    const batch = leads.slice(0, maxEval);
+    const {good,bad}=shortlist(leads,since);
+    const batch = good.slice(0, maxEval);
+    const audit = [...good,...bad].map(({company,title,url,fit})=>({company,title,url,...fit}));
+    if (!opts.dryRun) writeJson(join(STATE_DIR,'screening.json'),audit);
+    for(const item of bad.slice(0,10)) console.log('  Skip '+item.company+' / '+item.title+' — '+item.fit.why.join(', '));
+    console.log('Screened out '+bad.length+' leads before evaluation.');
+    for(const item of batch)console.log('  '+item.company+' ['+item.fit.points+'] '+item.fit.hits.join(', '));
     const outside = dropped.filter((d) => /outside the U\.S\.|German-market/.test(d.why)).length;
     const offTitle = dropped.filter((d) => d.why.startsWith('title has')).length;
     console.log(`\nPipeline: ${leads.length} lead(s) to evaluate · skipped ${outside} outside the U.S., ${offTitle} by daily.skip_title_words; taking ${batch.length}`);
@@ -445,7 +462,7 @@ async function main() {
 
     // 4. Apply
     // apply_limit is per day: several runs a day share it.
-    const left = Math.max(0, Number(settings.apply_limit) - submittedToday());
+    const left = remaining(settings.apply_limit, submittedToday());
     if (!opts.skipApply && left === 0) console.log(`\nApply: skipped, already ${settings.apply_limit} submitted today (daily.apply_limit)`);
     if (!opts.skipApply && left > 0) {
       const args = ['--from-tracker', '--limit', String(left), '--min-score', String(settings.min_score)];
@@ -455,7 +472,11 @@ async function main() {
       if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) args.push('--headless');
       if (opts.dryRun) args.push('--dry-run');
       summary.applyExit = runNode('auto-apply-workday.mjs', args, { label: 'Apply: Workday jobs from the tracker' });
-      summary.applyAtsExit = runNode('auto-apply-ats.mjs', args, { label: 'Apply: Greenhouse / Lever / Ashby jobs from the tracker' });
+      const atsLeft = remaining(settings.apply_limit, submittedToday());
+      summary.atsRemaining = atsLeft;
+      args[args.indexOf('--limit') + 1] = String(atsLeft);
+      if (![0, 2].includes(summary.applyExit) && opts.submit) console.warn('Workday exited abnormally. Check its log before continuing submissions.');
+      else if (atsLeft > 0) summary.applyAtsExit = runNode('auto-apply-ats.mjs', args, { label: 'Apply: Greenhouse / Lever / Ashby jobs from the tracker' });
     }
 
     // 5. Tracker spreadsheet (re-read: apply may have marked rows Applied)
@@ -464,6 +485,7 @@ async function main() {
 
     // 6. Publish what this run could not finish for the form finisher.
     if (handoff) summary.handoffExit = runNode('handoff-sync.mjs', ['out'], { label: 'Handoff: blocked list, commit and push' });
+    if (summary.handoffExit || summary.applyExit === 1 || summary.applyAtsExit === 1) process.exitCode = 1;
   } finally {
     release();
     if (!opts.dryRun) {
