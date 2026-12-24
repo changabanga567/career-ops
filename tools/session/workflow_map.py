@@ -44,8 +44,10 @@ for line in read('handoff/results.md').split('## Results')[-1].splitlines():
     ok = p[3].lower().replace(' ', '') == 'submitted:yes'
     key = p[0].lstrip('#') if p[0] != 'new' else f'new:{p[1]}:{p[2]}'
     results[key] = dict(num=p[0].lstrip('#'), company=p[1], role=p[2], ok=ok, date=p[4], note=' | '.join(p[5:])[:160])
-codex_done = [r for r in results.values() if r['ok']]
-codex_skip = [r for r in results.values() if not r['ok']]
+# The page labels these "today", so older results stay out.
+SENT = {'Applied', 'Responded', 'Assessment', 'Interview', 'Offer', 'Hired', 'Rejected'}
+codex_done = [r for r in results.values() if r['ok'] and r['date'] == today]
+codex_skip = [r for r in results.values() if not r['ok'] and r['date'] == today]
 
 leads = [l for l in read('inbox/leads.md').splitlines() if re.match(r'\s*-\s*\[', l)]
 
@@ -71,7 +73,7 @@ data = dict(
     updated=now.strftime('%a %b %-d, %-I:%M %p CT'), today=today,
     counts=dict(scored=len(evald), passed=len(passed), claudeSkipped=len(claude_skipped), codexDone=len(codex_done),
                 codexSkip=len(codex_skip), waiting=len(blocked), leads=len(leads),
-                applied=sum(1 for r in rows.values() if r['status'] == 'Applied')),
+                applied=sum(1 for r in rows.values() if r['status'] in SENT)),
     codexDone=codex_done, codexSkip=codex_skip, blocked=blocked,
     claudeSkipped=[dict(num=r['num'], company=r['company'], role=r['role'], why=re.sub(r'^(Skip|Dealbreaker)[:\s-]*', '', r['notes'])[:110]) for r in sorted(claude_skipped, key=lambda r: -r['num'])],
 )
