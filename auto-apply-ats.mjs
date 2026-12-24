@@ -426,7 +426,38 @@ async function applyField(page, field, answer, ctx) {
 
 const AFFIRM = ['Yes', 'I agree', 'I acknowledge', 'I confirm', 'I accept', 'Acknowledged', 'Agree', 'Accept', 'I have read', 'Confirm'].join(ALTERNATIVES);
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/**
+ * Greenhouse's employment block (company-name-0, title-0, start-date-month-0 …), filled from the cv.md jobs in order.
+ * Returns undefined when the field is not part of that block.
+ */
+export function employmentAnswer(meta, experience) {
+  const id = String(meta ?? '');
+  // The education block's dates share these labels; "Start date year" there is not a start date for this job.
+  if (/^(start|end)-(year|month)--\d+/.test(id)) return null;
+  const m = /^(company-name|title|start-date-month|start-date-year|end-date-month|end-date-year|current-role)-(\d+)/.exec(id);
+  if (!m) return undefined;
+  const job = experience?.[Number(m[2])];
+  if (!job) return null;
+  const month = (d) => MONTHS[Number(d?.mm) - 1] ?? '';
+  const answer = {
+    'company-name': job.company,
+    title: job.title,
+    'start-date-month': month(job.start),
+    'start-date-year': String(job.start?.yyyy ?? ''),
+    'end-date-month': month(job.end),
+    'end-date-year': String(job.end?.yyyy ?? ''),
+    'current-role': job.current ? 'Yes' : '',
+  }[m[1]];
+  // A job still held has no end date: "Current role" is ticked and the end boxes go away.
+  if (!answer) return job.current && m[1].startsWith('end-') ? { source: 'current-role', key: 'employment' } : null;
+  return { answer, source: 'cv', key: 'employment' };
+}
+
 function answerFor(field, ctx) {
+  const job = employmentAnswer(field.meta, ctx.experience);
+  if (job !== undefined) return job;
   const hit = ctx.resolve(field.label);
   if (hit) return { ...hit, key: hit.key };
   if (field.kind === 'checkbox') {
@@ -495,6 +526,7 @@ async function fillForm(page, ctx) {
           unanswered.push(field.options.length ? field.label + ' [options: ' + field.options.join(' / ') + ']' : field.label);
         continue;
       }
+      if (hit?.source === 'current-role') continue;
       if (!hit) {
         if (field.required && !field.value && !unanswered.some((u) => (u === field.label || u.startsWith(field.label+' [options: ')))) unanswered.push(field.options.length ? field.label + ' [options: ' + field.options.join(' / ') + ']' : field.label);
         continue;
@@ -782,6 +814,7 @@ async function main() {
     codeWait: opts.codeWait,
     email: config.personal?.email || profile.candidate?.email || '',
     learned: readLearned(),
+    experience: existsSync(cvPath) ? parseCvExperience(readFileSync(cvPath, 'utf-8')) : [],
     education: existsSync(cvPath) ? parseCvEducation(readFileSync(cvPath, 'utf-8')) : null,
     facts: existsSync(cvPath) ? reviewFacts({
       cvText: readFileSync(cvPath, 'utf-8'),

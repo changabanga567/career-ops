@@ -2,7 +2,7 @@
 // the Greenhouse / Lever / Ashby driver (auto-apply-ats.mjs).
 
 import assert from 'assert/strict';
-import { applicationUrl, boardSlug, greenhouseEmbedUrl, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
+import { applicationUrl, boardSlug, employmentAnswer, greenhouseEmbedUrl, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
 import { createResolver } from '../lib/workday-answers.mjs';
 import { pass, fail } from './helpers.mjs';
 
@@ -70,4 +70,21 @@ check('greenhouseEmbedUrl builds the Greenhouse-hosted form URL for a board post
   assert.equal(greenhouseEmbedUrl('https://job-boards.greenhouse.io/embed/job_app?for=acme&token=12'), null);
   assert.equal(greenhouseEmbedUrl('https://jobs.lever.co/acme/abc'), null);
   assert.equal(greenhouseEmbedUrl('not a url'), null);
+});
+
+check('employment block: cv.md jobs fill it; a job still held gets Current role and no end date', () => {
+  const jobs = [
+    { company: 'Acme', title: 'Project Manager', start: { mm: '02', yyyy: '2025' }, end: null, current: true },
+    { company: 'Beta', title: 'Analyst', start: { mm: '05', yyyy: '2022' }, end: { mm: '02', yyyy: '2024' }, current: false },
+  ];
+  assert.equal(employmentAnswer('company-name-0  ', jobs).answer, 'Acme');
+  assert.equal(employmentAnswer('start-date-month-0  ', jobs).answer, 'February');
+  assert.equal(employmentAnswer('start-date-year-0  ', jobs).answer, '2025');
+  assert.equal(employmentAnswer('current-role-0_1  ', jobs).answer, 'Yes');
+  assert.equal(employmentAnswer('end-date-year-0  ', jobs).source, 'current-role');
+  assert.equal(employmentAnswer('end-date-month-1  ', jobs).answer, 'February');
+  assert.equal(employmentAnswer('current-role-1_1  ', jobs), null);
+  assert.equal(employmentAnswer('title-2  ', jobs), null, 'no third job: leave it to the user');
+  assert.equal(employmentAnswer('start-year--0  ', jobs), null, 'education dates are not a job start date');
+  assert.equal(employmentAnswer('first_name  ', jobs), undefined);
 });
