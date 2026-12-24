@@ -1324,9 +1324,12 @@ async function fillWorkExperience(page, ctx) {
   return filled;
 }
 
-/** Earlier attempts can leave extra "Websites N" entries; duplicates of one URL block Save. Keep the first. */
+/**
+ * Earlier attempts can leave extra website entries; a blank or duplicate one blocks Save. Keep the first.
+ * Employers rename the section ("Websites", "Portfolio"), so match the entry's web address field, not its title.
+ */
 async function pruneExtraWebsites(page, ctx) {
-  const groups = page.locator('[role="group"][aria-labelledby^="Websites-"]');
+  const groups = page.locator('[role="group"][aria-labelledby^="Websites-"], [role="group"][aria-labelledby$="-panel"]:has([data-fkit-id^="webAddress-"])');
   for (let i = (await groups.count()) - 1; i >= 1; i--) {
     const del = groups.nth(i).getByRole('button', { name: /^delete$/i }).first();
     if (await del.isVisible().catch(() => false)) {
