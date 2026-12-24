@@ -1734,7 +1734,7 @@ async function main() {
   const parallel = ctx.prompt ? 1 : (opts.parallel ?? 3);
   if (parallel > 1) console.log(`running ${parallel} jobs at a time`);
 
-  const { chromium } = await import('playwright');
+  const { chromium } = await import('./lib/hardened-chromium.mjs');
   const browser = await chromium.launch(freshLaunchOptions({ headless: opts.headless }));
   const summary = [];
   // Each job gets its own context and browser session, so several tenants can run at once.

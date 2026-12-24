@@ -461,7 +461,7 @@ async function main() {
     // Resumes and applications both need a browser. Find out now, not after hours of evaluations.
     if (!opts.dryRun && !(opts.skipEvaluate && opts.skipApply)) {
       try {
-        const { chromium } = await import('playwright');
+        const { chromium } = await import('./lib/hardened-chromium.mjs');
         await (await chromium.launch(freshLaunchOptions({ headless: true }))).close();
       } catch (err) {
         throw new Error(`the browser does not start, so no resume or application can work: ${String(err.message).split('\n')[0]}`);

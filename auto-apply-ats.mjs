@@ -795,7 +795,7 @@ async function main() {
   };
   ctx.refreshResolver = () => { ctx.resolve = createResolver({ config: runConfig, profile, learned: ctx.learned, employer: ctx.employer, education: ctx.education }); };
 
-  const { chromium } = await import('playwright');
+  const { chromium } = await import('./lib/hardened-chromium.mjs');
   const browser = await chromium.launch(freshLaunchOptions({ headless: opts.headless }));
   const summary = [];
   // Asking in the terminal needs one job at a time; otherwise several boards run side by side.

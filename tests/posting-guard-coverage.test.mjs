@@ -63,6 +63,7 @@ const AGENT_EXCLUSIONS = new Map([
   ['remember-cli.mjs', 'records the user\'s preferred CLI; spawns no session'],
   ['rank-pipeline.mjs', 'sends pipeline row fields (company, role, URL), never a posting body'],
   ['batch-tailor.mjs', 'spawns tailoring workers over reports whose archived JD the evaluator already guarded'],
+  ['daily-job-run.mjs', 'sends the listing fields and URL; the worker runs auto-pipeline, which guards the JD it fetches'],
 ]);
 
 function roster(predicate, exclusions) {
