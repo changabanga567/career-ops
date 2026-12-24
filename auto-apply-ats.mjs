@@ -77,6 +77,20 @@ export function isAtsUrl(url) {
   return VENDORS.has(atsVendorOf(url));
 }
 
+/**
+ * Some employers show Greenhouse jobs on their own site (example.com/careers?gh_jid=123), where the board name is
+ * not in the link. `boards` (config greenhouse_boards: host -> board) turns that link into the real form's URL.
+ */
+export function greenhouseFormUrl(url, boards = {}) {
+  try {
+    const u = new URL(url);
+    const id = u.searchParams.get('gh_jid');
+    if (!/^\d+$/.test(id ?? '') || isAtsUrl(url)) return url;
+    const board = boards?.[u.hostname.replace(/^www\./, '')];
+    return board ? `https://job-boards.greenhouse.io/embed/job_app?for=${encodeURIComponent(board)}&token=${id}` : url;
+  } catch { return url; }
+}
+
 export function parseCli(argv) {
   const opts = { jobs: [], submit: false, headless: false, prompt: true, force: false, dryRun: false, help: false, fromTracker: false, limit: null, minScore: null, answers: null, codeWait: 6, parallel: null };
   let url = null;
@@ -733,10 +747,14 @@ export async function runAtsJob(browser, job, ctx) {
   }
 }
 
-function trackerJobs(opts) {
+function trackerJobs(opts, boards) {
   const trackerPath = resolveTrackerPath(DATA_ROOT);
+  const formUrl = (num) => greenhouseFormUrl(reportUrl(num) ?? '', boards) || null;
+  const ownSite = (url) => !isAtsUrl(url) && /[?&]gh_jid=\d+/.test(url);
   if (!existsSync(trackerPath)) throw new Error(`tracker not found: ${trackerPath}`);
-  const { jobs, skipped } = selectTrackerJobs(readFileSync(trackerPath, 'utf-8'), { reportUrl, findPdf: (n) => findReportPdf(n) }, { minScore: opts.minScore, accept: isAtsUrl });
+  const { jobs: found, skipped } = selectTrackerJobs(readFileSync(trackerPath, 'utf-8'), { reportUrl: formUrl, findPdf: (n) => findReportPdf(n) }, { minScore: opts.minScore, accept: (url) => isAtsUrl(url) || ownSite(url) });
+  const jobs = found.filter((job) => !ownSite(job.url));
+  for (const job of found.filter((j) => ownSite(j.url))) console.log(`  Hold #${job.report} Greenhouse job on the company's own site; add its board to greenhouse_boards in config/auto-apply.yml: ${job.url}`);
   for (const s of skipped) console.log(`  skip ${s}`);
   return selectQueue(DATA_ROOT, jobs, opts);
 }
@@ -780,7 +798,7 @@ async function main() {
   const profile = readYamlFile(getProfilePath(), 'config/profile.yml');
   const extra = readAnswersFile(opts.answers);
   const runConfig = { ...config, questions: [...extra, ...(config.questions ?? [])] };
-  if (opts.fromTracker) opts.jobs.push(...trackerJobs(opts));
+  if (opts.fromTracker) opts.jobs.push(...trackerJobs(opts, config.greenhouse_boards));
   const blacklistPath = join(DATA_ROOT, 'data', 'blacklist.md');
   const blacklist = existsSync(blacklistPath) ? parseBlacklist(readFileSync(blacklistPath, 'utf-8')) : [];
   opts.jobs = opts.jobs.filter((job) => {

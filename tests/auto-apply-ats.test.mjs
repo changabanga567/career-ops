@@ -2,7 +2,7 @@
 // the Greenhouse / Lever / Ashby driver (auto-apply-ats.mjs).
 
 import assert from 'assert/strict';
-import { applicationUrl, boardSlug, employmentAnswer, greenhouseEmbedUrl, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
+import { applicationUrl, boardSlug, employmentAnswer, greenhouseEmbedUrl, greenhouseFormUrl, isAtsUrl, parseCli, pickUnambiguous, strongMatch } from '../auto-apply-ats.mjs';
 import { createResolver } from '../lib/workday-answers.mjs';
 import { pass, fail } from './helpers.mjs';
 
@@ -87,4 +87,13 @@ check('employment block: cv.md jobs fill it; a job still held gets Current role 
   assert.equal(employmentAnswer('title-2  ', jobs), null, 'no third job: leave it to the user');
   assert.equal(employmentAnswer('start-year--0  ', jobs), null, 'education dates are not a job start date');
   assert.equal(employmentAnswer('first_name  ', jobs), undefined);
+});
+
+check("a Greenhouse job on the company's own site opens its real form when the board is known", () => {
+  const boards = { 'acme.com': 'acmeboard' };
+  assert.equal(greenhouseFormUrl('https://www.acme.com/careers?gh_jid=123', boards), 'https://job-boards.greenhouse.io/embed/job_app?for=acmeboard&token=123');
+  assert.equal(greenhouseFormUrl('https://other.com/jobs?gh_jid=123', boards), 'https://other.com/jobs?gh_jid=123');
+  assert.equal(greenhouseFormUrl('https://job-boards.greenhouse.io/acme/jobs/1?gh_jid=1', boards), 'https://job-boards.greenhouse.io/acme/jobs/1?gh_jid=1');
+  assert.equal(greenhouseFormUrl('https://jobs.lever.co/acme/abc', boards), 'https://jobs.lever.co/acme/abc');
+  assert.equal(greenhouseFormUrl('', boards), '');
 });

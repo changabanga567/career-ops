@@ -48,3 +48,17 @@ test('the same question with its "?" already stripped is still No', () => {
 test('"require us to obtain or extend employment authorization" is a sponsorship question', () => {
   assert.equal(sponsorshipLock('Will you now or in the future require EisnerAmper to obtain, maintain, or extend employment authorization?'), 'No');
 });
+
+test('"are you authorized to work" that mentions a visa in passing is Yes, not a sponsorship No', () => {
+  const resolve = createResolver({ config: { work_authorization: { authorized: 'Yes', needs_sponsorship: 'No' }, questions: [] }, profile: {} });
+  for (const q of [
+    'Are you currently legally authorized to work in the country in which this job is based (e.g. you are a citizen, you have a visa, etc.)?',
+    'Are you legally authorized to work in the United States (citizen, permanent resident or visa holder)?',
+  ]) assert.equal(resolve(q)?.answer, 'Yes', q);
+  for (const q of [
+    'Will you now or in the future require Samsara to commence ("sponsor") an immigration case in order to employ you?',
+    'Do you need a visa to be authorized to work in the United States?',
+    'Are you authorized to work in the United States only with visa sponsorship?',
+    'Do you require visa sponsorship to be legally authorized to work in the US?',
+  ]) assert.equal(resolve(q)?.answer, 'No', q);
+});
