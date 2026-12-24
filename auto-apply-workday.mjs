@@ -958,7 +958,9 @@ async function fillPromptOnce(page, box, answer, alts = []) {
   await pause(700, 1000);
   let { loc, texts } = await visibleOptions(page);
   // Long lists (Field of Study on some tenants) search server-side and can take a few seconds.
-  for (let wait = 0; wait < 4 && texts.length === 0; wait++) {
+  // Until the results arrive the full unfiltered list can still be showing, so wait for a match too, not just for any options.
+  const settled = () => texts.length > 0 && (pickOption(answer, texts) !== -1 || texts.some((t) => /^all$/i.test(t)));
+  for (let wait = 0; wait < 4 && !settled(); wait++) {
     await pause(900, 1200);
     ({ loc, texts } = await visibleOptions(page));
   }
