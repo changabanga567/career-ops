@@ -113,3 +113,20 @@ schtasks /Create /SC DAILY /ST 07:55 /TN "career-ops daily" /TR "cmd /c cd /d \"
 ```
 
 Scheduled runs can't ask questions, so a job with a new question is skipped and logged as `needs_input`. Run `node auto-apply-workday.mjs --from-tracker` by hand now and then to answer those questions; each answer is remembered. Remove the schedule with `schtasks /Delete /TN "career-ops daily"`.
+
+### On-site exceptions to a remote-only search
+
+`daily.onsite_ok` in `config/auto-apply.yml` names the kinds of job you would take in person while `daily.remote_only` is on. A lead qualifies when its title matches `titles` or its employer matches `companies`, and its site matches `locations` (and `region`, when set). Leave `locations` out to accept anywhere in the U.S. `area` is the same limit in words for the evaluator, and `allow_title_words` lifts entries of `daily.skip_title_words` for these leads only. When such a job passes, its on-site and commute form questions are answered "Yes" for that job alone, in `data/auto-apply/job-answers/{report}-onsite.yml`.
+
+```yaml
+daily:
+  remote_only: true
+  onsite_ok:
+    label: "data center job"
+    area: "within an hour of Salem, Oregon"
+    titles: [data center, data centers]
+    locations: [Salem, Portland]
+    region: [OR, Oregon]
+```
+
+The fit gate holds a job for a broken rule or a required qualification the CV does not support (`blockers`). Softer mismatches (`gaps`), unposted pay and an unstated employment type are recorded but do not hold it.
