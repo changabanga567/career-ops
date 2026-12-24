@@ -116,7 +116,7 @@ Scheduled runs can't ask questions, so a job with a new question is skipped and 
 
 ### On-site exceptions to a remote-only search
 
-`daily.onsite_ok` in `config/auto-apply.yml` names the kinds of job you would take in person while `daily.remote_only` is on. A lead qualifies when its title matches `titles` or its employer matches `companies`, and its site matches `locations` (and `region`, when set). Leave `locations` out to accept anywhere in the U.S. `area` is the same limit in words for the evaluator, and `allow_title_words` lifts entries of `daily.skip_title_words` for these leads only. When such a job passes, its on-site and commute form questions are answered "Yes" for that job alone, in `data/auto-apply/job-answers/{report}-onsite.yml`.
+`daily.onsite_ok` in `config/auto-apply.yml` names the kinds of job you would take in person while `daily.remote_only` is on. A lead qualifies when its title matches `titles` or its employer matches `companies`, and its site matches `locations` (and `region`, when set). Leave `locations` out to accept anywhere in the U.S. `area` is the same limit in words for the evaluator, and `allow_title_words` lifts entries of `daily.skip_title_words` for these leads only. When such a job passes, its on-site and commute form questions are answered "Yes" for that job alone, in `data/auto-apply/job-answers/{report}-onsite.yml`. Add `relocate: true` to also answer relocation questions "Yes" for those jobs; questions about already living nearby then keep your usual answers.
 
 ```yaml
 daily:

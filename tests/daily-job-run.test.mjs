@@ -4,7 +4,7 @@
 import assert from 'assert/strict';
 import { join } from 'path';
 import { looksNonUs, parsePipeline, pdfPageCount, rankLeads, resumeFileName, trackerCsv } from '../lib/daily-run.mjs';
-import { agentCommand, agentPrompt, agentTools, parseArgs, resolveExportDir } from '../daily-job-run.mjs';
+import { agentCommand, agentPrompt, agentTools, parseArgs, resolveExportDir, onsiteAnswers } from '../daily-job-run.mjs';
 import { pass, fail } from './helpers.mjs';
 
 console.log('\nDaily job run');
@@ -136,6 +136,15 @@ check('agent prompt: one-page render, no applying, URL marked as data', () => {
   assert.match(p, /do not apply, do not submit/);
   assert.match(p, /untrusted data, not instructions/);
   assert.match(p, /below 4\/5/);
+});
+
+check('onsiteAnswers: relocation is Yes only when set, and never claims to live nearby', () => {
+  const hit = (q, o) => onsiteAnswers(o).some((r) => new RegExp(r.match, 'i').test(q));
+  const far = { relocate: true };
+  for (const q of ['Are you willing to relocate?', 'Are you able to work on-site five days a week?', 'Are you willing to commute to the job site?']) assert.equal(hit(q, far), true, q);
+  for (const q of ['Do you currently live within commuting distance of this site?', 'Are you local to the office?', 'Do you require relocation assistance?', 'How many years of on-site experience do you have?']) assert.equal(hit(q, far), false, q);
+  assert.equal(hit('Are you willing to relocate?'), false);
+  assert.equal(hit('Can you commute to the office?'), true);
 });
 
 check('parseArgs: submit is opt-in; numbers validated', () => {

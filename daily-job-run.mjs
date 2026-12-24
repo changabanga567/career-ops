@@ -258,16 +258,28 @@ export function agentCommand(cli, settings = {}, scripts = rootScripts(), dataRo
   }
 }
 
-/** One job's own form answers: this one can be worked in person, unlike the rest of a remote-only search. */
-export function onsiteAnswers() {
-  return [{ match: '^(?!.*(relocat|how many|years|experience|travel|remote)).*\\b(on-?site|in-?office|in[- ]person|in (the|our|an) office|hybrid|commut)', answer: 'Yes' }];
+/**
+ * One job's own form answers: this one can be worked in person, unlike the rest of a remote-only search.
+ * With `relocate` the site may be far away, so questions about already living nearby are left to the usual rules.
+ */
+export function onsiteAnswers({ relocate = false } = {}) {
+  const never = 'how many|years|experience|travel|remote';
+  const rules = [];
+  if (relocate) rules.push({ match: `^(?!.*(${never}|assistance|package|reimburs|expense)).*\\brelocat`, answer: 'Yes' });
+  rules.push({
+    match: relocate
+      ? `^(?!.*(relocat|${never}|distance|\\blive|resid|\\blocal\\b|located|currently)).*\\b(on-?site|in-?office|in[- ]person|in (the|our|an) office|hybrid|(willing|able|can you) .*commut)`
+      : `^(?!.*(relocat|${never})).*\\b(on-?site|in-?office|in[- ]person|in (the|our|an) office|hybrid|commut)`,
+    answer: 'Yes',
+  });
+  return rules;
 }
 
-function writeOnsiteAnswers(report) {
+function writeOnsiteAnswers(report, cfg) {
   const dir = join(STATE_DIR, 'job-answers');
   mkdirSync(dir, { recursive: true });
   // JSON is valid YAML, which is what the apply scripts read here.
-  writeJson(join(dir, `${String(report).padStart(3, '0')}-onsite.yml`), onsiteAnswers());
+  writeJson(join(dir, `${String(report).padStart(3, '0')}-onsite.yml`), onsiteAnswers({ relocate: cfg?.relocate === true }));
 }
 
 function evaluate(leads, settings) {
@@ -305,7 +317,7 @@ function evaluate(leads, settings) {
     const report=Number(match?.[2])||null;
     writeJson(file,[{url:lead.url,report,at:new Date().toISOString(),...(lead.onsite?{onsite:true}:{}),...check}, ...records.filter(x=>x.url!==lead.url)]);
     const inPerson=lead.onsite&&!(check.facts?.usRemote===true&&check.facts?.officeDays===0);
-    if(inPerson&&report&&!check.why.length)writeOnsiteAnswers(report);
+    if(inPerson&&report&&!check.why.length)writeOnsiteAnswers(report, settings.onsite_ok);
     if(check.why.length)console.log('  Tracker hold: '+check.why.join(', '));
     if (!finished && r.stderr) console.log(`    ${String(r.stderr).trim().split('\n').slice(-2).join(' | ').slice(0, 300)}`);
     if (finished) {
