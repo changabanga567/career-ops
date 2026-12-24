@@ -33,6 +33,7 @@ Read `config/profile.yml` for:
 - `cover_letter.notice_period_days` (default: omit if key absent)
 - `cover_letter.primary_domain` (default: infer from cv.md if absent)
 - `cover_letter.language_learning` (default: empty list if absent)
+- `ai_disclosure`, for the optional closing note (see `_writing.md` → **AI-use disclosure**)
 
 Read `cv.md` for:
 - Professional summary (profile introduction source)
@@ -44,9 +45,14 @@ Read `modes/_writing.md` — the shared writing guidance (Voice DNA guardrail, W
 
 Read `modes/_profile.md` if it exists — the candidate's personalization file. It captures their target roles, adaptive framing and archetypes, exit narrative, cross-cutting advantage, proof points, comp targets, negotiation scripts, location policy, and any voice or writing-style rules they have added. Its rules **govern the letter's voice and structure and override the generic defaults in this mode and in `_writing.md`**, so the candidate's personalization is never lost.
 
+If `modes/_profile.md` has no `## Writing Style` section and `writing-samples/` holds a file other than `README.md`, run the Writing Style calibration in `modes/_writing.md` now and write the result to `modes/_profile.md` before drafting. Skip this when the section already exists.
+
 ---
 
 ## Step 2 — Parse the JD
+
+Apply the employer-policy check in `modes/_writing.md` → **AI-use disclosure**
+before continuing with an opted-in letter.
 
 Extract:
 - **Role title** (exact wording from JD)
@@ -246,6 +252,9 @@ Specific to this company's actual situation. Not generic.
 [Closing — 1-2 sentences]
 Availability + any gap acknowledgments the user chose to include (Step 5).
 
+[AI-use disclosure — if enabled and applicable]
+Use the closing note from `modes/_writing.md` → **AI-use disclosure**.
+
 [Language closing — if applicable]
 Only if user confirmed inclusion in Step 5. Written in that language. Italic in PDF.
 ```
@@ -333,7 +342,7 @@ Assemble the JSON payload:
       {"lead": "...", "impact": "..."}
     ],
     "problems_section": "{approved problems paragraph}",
-    "closing": "{approved closing}",
+    "closing": "{approved closing, including the AI-use note if approved}",
     "language_closing": "{approved language sentence or null}"
   },
   "user_inputs": [
@@ -342,8 +351,7 @@ Assemble the JSON payload:
     "{Step 6 answer B, verbatim}",
     "{Step 6 answer C, verbatim}",
     "{Step 6 answer D, verbatim}"
-  ],
-  "output_path": "output/{company-slug}-{role-slug}-cover.pdf"
+  ]
 }
 ```
 
@@ -351,12 +359,18 @@ Each `achievements[].lead` must be a bare phrase with no trailing comma or other
 
 Write payload to `/tmp/cover-payload-{company-slug}.json`.
 
-Run:
+Leave `output_path` out of the payload. The script names the file itself: with a report it is `output/{NNN}-{company-slug}-cover-{candidate-slug}-{YYYY-MM-DD}.pdf` (the one standard in `lib/output-names.mjs`), so the cover letter sorts next to the CV for the same application.
+
+Cover drafts, coverage reports and other agent working files are not deliverables: write them to `output/diagnostics/{NNN}-{company-slug}-{kind}.{ext}` (the rule in `DATA_CONTRACT.md`), never loose in `output/`. Delete the payload JSON after a successful render.
+
+Run, passing the report number when an evaluation report exists for this role (slug mode, or any role already in the tracker):
 ```bash
-node generate-cover-letter.mjs --payload /tmp/cover-payload-{company-slug}.json
+node generate-cover-letter.mjs --payload /tmp/cover-payload-{company-slug}.json --report {NNN}
 ```
 
-Report the output path and file size.
+With no report, omit `--report`; the file falls back to `output/{company}-{role}-cover.pdf`.
+
+Report the output path and file size. If the script reports the cover letter over its page budget, nothing was written: there is no path to report and no `PDF generated` note to add; trim and rerun first.
 
 ---
 

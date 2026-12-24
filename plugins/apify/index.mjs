@@ -30,6 +30,7 @@ import { createHash } from 'crypto';
 import { join } from 'path';
 import * as yaml from 'js-yaml';
 import { hasToken, runActor } from './_apify.mjs';
+import { localToday } from '../../lib/local-today.mjs';
 
 const JDS_DIR = 'jds';
 const MIN_JD_BODY_CHARS = 50;
@@ -96,7 +97,7 @@ export function htmlToText(s) {
   let prev;
   do {
     prev = cleaned;
-    cleaned = cleaned.replace(/<[^>]+>/g, '');
+    cleaned = cleaned.replace(/<([^>]*)(>?)/g, (tag, body, close) => (close && body ? '' : tag));
   } while (cleaned !== prev);
   return cleaned
     // Decode &amp; LAST so `&amp;#60;` round-trips to `&#60;` not `<`.
@@ -130,7 +131,8 @@ function saveJd(normalized, descriptionBody, sourceLabel, root) {
     const filepath = join(jdsDir, filename);
     relPath = `${JDS_DIR}/${filename}`;
     if (existsSync(filepath)) return relPath;
-    const today = new Date().toISOString().slice(0, 10);
+    // The local day, like every other date the repo stamps (lib/local-today.mjs).
+    const today = localToday();
     const frontmatter = yaml.dump({
       title: normalized.title,
       company: normalized.company,

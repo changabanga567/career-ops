@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildHtml } from '../generate-cover-letter.mjs';
 import { assertFacts, verifyFacts } from '../verify-cv-facts.mjs';
+import { describeSpawn, exitedNonZero } from './helpers/describe-spawn.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const COVER_PDF_REGISTER = pathToFileURL(join(ROOT, 'tests', 'fixtures', 'cover-pdf-register.mjs')).href;
@@ -82,6 +83,33 @@ test('a plan answer does not support a past percentage the letter repeats', () =
   assert.deepEqual(result.invented, ['40%']);
 });
 
+test('a Turkish plan supports its own percentage and leaves completed work to career evidence', () => {
+  const plan = 'İlk 90 günde dönüşüm oranını %20 artırmayı planlıyorum.';
+  assert.deepEqual(check(letter(plan)).invented, ['20%']);
+  assert.equal(check(letter(plan), [plan]).verdict, 'pass');
+  assert.equal(check(letter('Dönüşüm oranını %20 artıracağım.'), [plan]).verdict, 'pass');
+  assert.deepEqual(check(letter('Dönüşüm oranını %20 artırdım ve bunu sürdürmeyi planlıyorum.'), [plan]).invented, ['20%']);
+  assert.deepEqual(check(letter('Geçmişte dönüşümü %20 artırdım ve burada dönüşümü %20 artırmayı planlıyorum.'), [plan]).invented, ['20%']);
+});
+
+test('Turkish percentage plans allow a decimal comma and an explicit rate modifier', () => {
+  const plan = 'Dönüşüm oranını %20,5 oranında artırmayı planlıyorum.';
+  assert.deepEqual(check(letter(plan)).invented, ['20.5%']);
+  assert.equal(check(letter(plan), ['My target is 20.5%.']).verdict, 'pass');
+  assert.equal(check(letter(plan.replace(',', '.')), [plan]).verdict, 'pass');
+  assert.equal(check(letter(plan.toLocaleUpperCase('tr')), [plan]).verdict, 'pass');
+  assert.deepEqual(check(letter('DÖNÜŞÜMÜ %20,5 ARTIRDIM.'), [plan]).invented, ['20.5%']);
+  assert.deepEqual(check(letter('Dönüşümü %20,5 artırdım. ' + plan), [plan]).invented, ['20.5%']);
+});
+
+test('leading percentages distinguish achievements from plans and preserve decimal precision', () => {
+  const plan = ['I will improve conversion by 20%.'];
+  assert.deepEqual(check(letter('I increased conversion by %20 and will improve retention.'), plan).invented, ['20%']);
+  assert.deepEqual(check(letter('I will improve conversion by %20.'), plan).invented, []);
+  assert.deepEqual(check(letter('I will improve conversion by %0,125.'), ['My target is 0.125%.']).invented, []);
+  assert.deepEqual(check(letter('I will improve conversion by 0.125%.'), ['My target is %0,125.']).invented, []);
+});
+
 test('a later percentage in the same sentence can still be the plan', () => {
   const result = check(
     letter('I grew revenue 40% and will grow it 50%.'),
@@ -89,6 +117,26 @@ test('a later percentage in the same sentence can still be the plan', () => {
   );
   assert.equal(result.verdict, 'block');
   assert.deepEqual(result.invented, ['40%']);
+});
+
+test('a completed percentage range requires evidence for both endpoints', () => {
+  const plan = ['I will improve retention by 20%.'];
+  assert.deepEqual(check(letter('I increased conversion from %10 to %20 and will improve retention.'), plan).invented, ['10%', '20%']);
+  assert.deepEqual(check(letter('I increased conversion by %10 and will improve retention by %20.'), plan).invented, ['10%']);
+});
+
+test('a relative clause needs factual evidence for its historical percentage', () => {
+  const plan = ['I will improve conversion by 20%.'];
+  assert.deepEqual(check(letter('I will have increased conversion by %20 to match the %20 I achieved last year.'), plan).invented, ['20%']);
+  assert.deepEqual(check(letter('I will have increased conversion by %20 to match the 10% that we previously achieved.'), plan).invented, ['10%']);
+});
+
+test('future-perfect percentages use plan evidence without excusing independent past claims', () => {
+  const plan = ['I will improve conversion by 20%.'];
+  assert.deepEqual(check(letter('I will have increased conversion by %20.'), plan).invented, []);
+  assert.deepEqual(check(letter('I will have increased conversion by %20.'), []).invented, ['20%']);
+  assert.deepEqual(check(letter('I increased retention from %5 to %10 and will have increased conversion by %20.'), plan).invented, ['5%', '10%']);
+  assert.deepEqual(check(letter('I will have increased conversion by %20 as I improved retention by %10.'), plan).invented, ['10%']);
 });
 
 test('a later percentage stays the plan when the earlier past verb has no percentage', () => {
@@ -170,7 +218,7 @@ test('the fact-check CLI names only the files it read', () => {
       env: { ...process.env, CAREER_OPS_ROOT: dir, CAREER_OPS_DATA_DIR: '' },
     });
     const text = `${result.stdout ?? ''}${result.stderr ?? ''}`;
-    assert.equal(result.status, 1, text);
+    assert.equal(result.status, 1, describeSpawn(result, text));
     assert.match(text, /6 months/);
     assert.match(text, /cv\.md and article-digest\.md/);
     assert.doesNotMatch(text, /answers|this letter/);
@@ -214,17 +262,17 @@ function coverPayload(opening, extra = {}) {
 test('generate-cover-letter counts user_inputs as a source for this letter', () => {
   const blocked = runCover(coverPayload(PLAN));
   assert.match(blocked.text, /6 months/, blocked.text);
-  assert.notEqual(blocked.status, 0);
+  assert.ok(exitedNonZero(blocked), describeSpawn(blocked, 'expected a non-zero exit'));
 
   const passed = runCover(coverPayload(PLAN, { user_inputs: [PLAN] }));
-  assert.equal(passed.status, 0, passed.text);
+  assert.equal(passed.status, 0, describeSpawn(passed));
   assert.doesNotMatch(passed.text, /Fact check failed/, passed.text);
   assert.doesNotMatch(passed.text, /6 months/, passed.text);
 });
 
 test('generate-cover-letter counts an answers object as a source', () => {
   const passed = runCover(coverPayload(PLAN, { answers: { approach: PLAN, tone: 'direct' } }));
-  assert.equal(passed.status, 0, passed.text);
+  assert.equal(passed.status, 0, describeSpawn(passed));
   assert.doesNotMatch(passed.text, /Fact check failed/, passed.text);
   assert.doesNotMatch(passed.text, /6 months/, passed.text);
 });
@@ -232,13 +280,13 @@ test('generate-cover-letter counts an answers object as a source', () => {
 test('generate-cover-letter still blocks a number the candidate did not supply', () => {
   const blocked = runCover(coverPayload(INVENTED, { user_inputs: [PLAN], answers: { approach: PLAN } }));
   assert.match(blocked.text, /9 months/, blocked.text);
-  assert.notEqual(blocked.status, 0);
+  assert.ok(exitedNonZero(blocked), describeSpawn(blocked, 'expected a non-zero exit'));
 });
 
 test('the letter body is not a source for itself', () => {
   const blocked = runCover(coverPayload(PLAN, { user_inputs: ['I will start by reading the incident reviews.'] }));
   assert.match(blocked.text, /6 months/, blocked.text);
-  assert.notEqual(blocked.status, 0);
+  assert.ok(exitedNonZero(blocked), describeSpawn(blocked, 'expected a non-zero exit'));
 });
 
 test('cover mode tells the agent to pass those answers through as sources', () => {

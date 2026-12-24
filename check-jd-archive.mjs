@@ -17,6 +17,10 @@
  *       modes/pdf.md) with substantive content, not an empty placeholder, or
  *   (b) a corresponding jds/ capture exists for it.
  *
+ * A gambit report (`**Mode:** gambit`, modes/gambit.md) is out of scope: it has
+ * no posting (`**URL:** N/A (no posting)`), and the synthetic role it evaluates
+ * is written in the report itself, so there is nothing to archive.
+ *
  * (b) reuses jd-capture.mjs's findCaptureForReport — the same report-number
  * lookup outcome.mjs already relies on — rather than inventing a new slug
  * matcher. That function only resolves captures written with a numeric
@@ -77,12 +81,15 @@ import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, writeFil
 import { join, dirname, basename, relative, isAbsolute } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
-import { flagValue } from './lib/cli-flags.mjs';
+import { flagValue, validateFlags } from './lib/cli-flags.mjs';
 import { findCaptureForReport } from './jd-capture.mjs';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { resolveColumns, parseTrackerRow, extractTrackerReportNumbers } from './tracker-parse.mjs';
-import { loadCanonicalStates, resolveCanonicalState, resolveTrackerPath } from './tracker-utils.mjs';
+import {
+  loadCanonicalStates, resolveCanonicalState, resolveTrackerPath, stripStatusDecoration,
+} from './tracker-utils.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { JD_ARCHIVE_HEADING, JD_HEADING_RE, NEXT_REPORT_SECTION_RE } from './lib/jd-archive-section.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
 const DATA_ROOT = getCareerOpsRoot();
@@ -104,7 +111,7 @@ const RETROACTIVE_TERMINAL_LABELS = new Set(['Rejected', 'Discarded', 'SKIP', 'H
 // is treated as an unfilled placeholder, not an archive — a bare heading
 // with nothing under it (or a one-line "(see URL above)" stub) should not
 // pass as verbatim JD text.
-const MIN_ARCHIVE_CHARS = 40;
+export const MIN_ARCHIVE_CHARS = 40;
 
 const USAGE = `Usage:
   node check-jd-archive.mjs                      # full JSON findings to stdout
@@ -116,14 +123,8 @@ const USAGE = `Usage:
   node check-jd-archive.mjs --self-test           # run the in-memory test suite
   node check-jd-archive.mjs --help                # print this usage block and exit`;
 
-// --- CLI args ---
-const args = process.argv.slice(2);
-const summaryMode = args.includes('--summary');
-const selfTestMode = args.includes('--self-test');
-const reportsDirArg = flagValue(args, '--reports-dir') ?? null;
-const jdsDirArg = flagValue(args, '--jds-dir') ?? null;
-const trackerArg = flagValue(args, '--tracker') ?? null;
-const noTrackerMode = args.includes('--no-tracker');
+const PATH_FLAGS = ['--reports-dir', '--jds-dir', '--tracker'];
+const KNOWN_FLAGS = [...PATH_FLAGS, '--summary', '--no-tracker', '--self-test', '--help', '-h'];
 
 // --- Report filename parsing ---
 // reports/{###}-{company-slug}-{YYYY-MM-DD}.md (AGENTS.md "Save report .md").
@@ -139,20 +140,13 @@ export function parseReportFilename(filename) {
 }
 
 // --- Archive-section detection ---
-// Matches "## Job Description", with or without a parenthetical/suffix (the
-// canonical heading is "## Job Description (archived verbatim)"). Content is
-// read up to the next KNOWN report-section heading or end of file — not any
-// "## " line, because a JD pasted verbatim can itself contain markdown-style
-// sub-headings (e.g. "## Responsibilities"), which would otherwise truncate
-// the section and falsely report a real archive as missing (CodeRabbit,
-// PR #2791). The allowlist below is every section name modes/oferta.md's
-// report template actually uses; a real JD's own text is vanishingly
-// unlikely to collide with one verbatim. HTML comments are stripped before
-// the length check so a commented-out template stub doesn't count as
-// archived text.
-const JD_HEADING_RE = /^##\s+Job Description\b.*$/im;
-const NEXT_REPORT_SECTION_RE =
-  /^##\s+(?:Machine Summary|Keywords extracted|[A-Z]\)|Block\s[A-Z]\b|Risk Summary|Cover Letter Draft|Post-evaluation|Liveness gate|Blacklist gate|Bounded Research Budget|Step 0\b)/im;
+// JD_HEADING_RE and NEXT_REPORT_SECTION_RE are shared with the evaluators that
+// write the section (lib/jd-archive-section.mjs), so writer and reader agree on
+// where it starts and ends. Content runs to the next KNOWN report-section
+// heading or end of file, not to any "## " line, because a verbatim JD can
+// carry its own sub-headings (CodeRabbit, PR #2791). HTML comments are
+// stripped before the length check so a commented-out template stub doesn't
+// count as archived text.
 
 // The unfilled modes/oferta.md template placeholder ("(the posting's full
 // text, pasted verbatim — see requirement below)") is 66 characters — longer
@@ -162,6 +156,80 @@ const NEXT_REPORT_SECTION_RE =
 // alone.
 const UNFILLED_TEMPLATE_PLACEHOLDER =
   "(the posting's full text, pasted verbatim — see requirement below)";
+
+// Every localized evaluation mode (modes/<lang>/*.md) carries its own
+// translation of that placeholder under the same heading, and each one clears
+// MIN_ARCHIVE_CHARS too. The set is read from the templates themselves rather
+// than copied here, so a new locale or a reworded placeholder cannot drift out
+// of it. A placeholder is the parenthesized line (ASCII or full-width
+// parentheses, for the CJK templates) directly under the heading. The English
+// constant stays in the set even when modes/ cannot be read.
+const PLACEHOLDER_LINE_RE = /^[(（].*[)）]$/;
+
+// Whitespace-insensitive, so a placeholder re-wrapped or re-indented on paste
+// is still recognized. Whitespace is removed, not collapsed to a space: a line
+// break between two CJK characters has no space to collapse to.
+const normalizePlaceholder = (text) => text.replace(/\s+/g, '');
+
+export function collectTemplatePlaceholders(modesDir) {
+  const placeholders = new Set([normalizePlaceholder(UNFILLED_TEMPLATE_PLACEHOLDER)]);
+  const files = [];
+  let entries;
+  try {
+    entries = readdirSync(modesDir, { withFileTypes: true });
+  } catch {
+    return placeholders;
+  }
+  for (const entry of entries) {
+    const path = join(modesDir, entry.name);
+    if (entry.isFile() && entry.name.endsWith('.md')) {
+      files.push(path);
+    } else if (entry.isDirectory()) {
+      // One unreadable locale directory must not drop every other locale.
+      try {
+        for (const name of readdirSync(path)) {
+          if (name.endsWith('.md')) files.push(join(path, name));
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  for (const file of files) {
+    let lines;
+    try {
+      lines = readFileSync(file, 'utf-8').split(/\r?\n/);
+    } catch {
+      continue;
+    }
+    lines.forEach((line, i) => {
+      const next = (lines[i + 1] ?? '').trim();
+      if (line.trim() === JD_ARCHIVE_HEADING && PLACEHOLDER_LINE_RE.test(next)) {
+        placeholders.add(normalizePlaceholder(next));
+      }
+    });
+  }
+  return placeholders;
+}
+
+// The templates require a leading "Posted: ..." line in the section
+// (modes/oferta.md), so an evaluator can fill that line in and leave the
+// placeholder under it. The line is dropped before the comparison, as
+// isPathOnlyPointer() does below.
+//
+// batch/batch-prompt.md carries a placeholder of its own, which clears
+// MIN_ARCHIVE_CHARS too. It is outside modes/ and braced rather than
+// parenthesized, so the collector never sees it, and batch-runner.sh rewrites
+// the {{JD_FILE}} inside it, so it can only be matched by shape. The template's
+// closing --- rule stays in the extracted section, so it is dropped first.
+const BATCH_TEMPLATE_PLACEHOLDER_RE = /^\{the JD text from .+ pasted here verbatim\}$/i;
+let templatePlaceholders = null;
+function isUnfilledTemplatePlaceholder(strippedSection) {
+  templatePlaceholders ??= collectTemplatePlaceholders(join(CAREER_OPS, 'modes'));
+  const withoutPostedLine = strippedSection.replace(POSTED_LINE_RE, '');
+  return templatePlaceholders.has(normalizePlaceholder(withoutPostedLine))
+    || BATCH_TEMPLATE_PLACEHOLDER_RE.test(withoutPostedLine.replace(/^-{3,}\s*$/gm, '').trim().replace(/\s+/g, ' '));
+}
 
 // modes/oferta.md documents a second legitimate shape for this section: a
 // pointer to a jds/ capture in place of the verbatim text, for a JD too long
@@ -212,7 +280,20 @@ function isPathOnlyPointer(strippedSection) {
 // login-wall/404-shell/paywall/JS-required shapes the issue calls out are
 // rejected here, not every possible "closed" phrasing — over-rejecting a
 // real archived-but-closed posting would be its own bug (#3829 analysis).
+//
+// The bot-wall vendors below are the same class as the Akamai denial in the
+// access-denied entry (#8755): a fetch that a site's protection refuses gets
+// back a page of chrome that clears MIN_ARCHIVE_CHARS, so the report says
+// "(archived verbatim)" over a denial and the evaluator then reads the denial
+// as the posting. Each one matches a SENTENCE of the interstitial, never the
+// vendor's name alone: a security-engineering posting may legitimately name
+// Cloudflare, DataDome, Imperva or Sucuri in its requirements.
 const NON_CONTENT_MARKERS = [
+  {
+    category: 'service-unavailable',
+    reason: 'looks like a service interruption, not a posting',
+    re: /(?:Workday is currently unavailable|We are experiencing a service interruption|your service will be restored as quickly as possible)/i,
+  },
   {
     category: 'login-wall',
     reason: 'looks like a sign-in/login wall, not a posting',
@@ -224,6 +305,39 @@ const NON_CONTENT_MARKERS = [
     re: /(404\s*(?:error|not found)|page not found|this job posting is no longer available)/i,
   },
   {
+    category: 'access-denied',
+    reason: 'looks like an Access Denied bot-block page, not a posting',
+    re: /(you don['’]t have permission to access\b[^\n]*\bon this server|reference\s*#([\w.]+)\s+https?:\/\/errors\.edgesuite\.net\/\2\b)/i,
+  },
+  {
+    category: 'access-denied',
+    // PerimeterX/HUMAN's denial, which is what a blocked fetch of a retail or
+    // ATS page comes back with. The whole sentence is matched, not the bare
+    // "Access to this page has been denied": a support or security posting can
+    // quote the short form when describing user reports, and the automation
+    // clause is what makes it the page rather than prose. The two clauses sit on
+    // separate lines in the real page, and the audit path keeps line breaks, so
+    // the span crosses them.
+    reason: 'looks like a PerimeterX/HUMAN Access Denied page, not a posting',
+    re: /access to this page has been denied[\s\S]{0,120}?\b(?:automation tools|press (?:&|and) hold)\b/i,
+  },
+  {
+    category: 'access-denied',
+    // Imperva/Incapsula answers a refused request with this pair and nothing
+    // else. Both halves are required: "request unsuccessful" alone is what a
+    // 500 shell says, and "incident ID" alone says nothing.
+    reason: 'looks like an Imperva/Incapsula denial, not a posting',
+    re: /request unsuccessful[\s\S]{0,120}?incapsula incident id/i,
+  },
+  {
+    category: 'access-denied',
+    // Sucuri's block page is titled with this line. Anchored to the separator
+    // so a posting that names the product ("our stack runs behind the Sucuri
+    // Website Firewall; you will tune rules") is not read as the block page.
+    reason: 'looks like a Sucuri firewall denial, not a posting',
+    re: /sucuri website firewall\s*(?:-|–|—|\|)\s*access denied/i,
+  },
+  {
     category: 'paywall',
     reason: 'looks like a paywall/subscription interstitial, not a posting',
     re: /(subscribe to continue reading|this content is for subscribers)/i,
@@ -231,7 +345,10 @@ const NON_CONTENT_MARKERS = [
   {
     category: 'js-required',
     reason: 'looks like a "please enable JavaScript" shell, not a posting',
-    re: /(please enable javascript|this site requires javascript|<noscript)/i,
+    // "Enable JavaScript and cookies to continue" is Cloudflare's own
+    // interstitial sentence, which the phrase list in liveness-core.mjs also
+    // matches; without it the page cleared the length gate and archived.
+    re: /(please enable javascript|enable javascript and cookies to continue|this site requires javascript|<noscript)/i,
   },
   {
     category: 'paraphrase',
@@ -254,7 +371,7 @@ const NON_CONTENT_MARKERS = [
     // These phrases are how the actual interstitial page renders, not a
     // topic a JD would describe.
     reason: 'looks like a bot-verification/challenge page, not a posting',
-    re: /(checking your browser before accessing|verify(?:ing)? (?:that )?you are (?:a )?human|please stand by,? while we (?:are )?check(?:ing)? your browser|cloudflare ray id|captcha verification required to continue)/i,
+    re: /(checking your browser before accessing|verify(?:ing)? (?:that )?you are (?:a )?human|please stand by,? while we (?:are )?check(?:ing)? your browser|cloudflare ray id|captcha verification required to continue|please enable js and disable any ad blocker|our systems have detected unusual traffic)/i,
   },
 ];
 
@@ -318,7 +435,7 @@ export function detectJdSectionMarker(content) {
 export function hasEmbeddedJdArchive(content) {
   const stripped = extractStrippedJdSection(content);
   if (stripped === null) return false;
-  if (stripped === UNFILLED_TEMPLATE_PLACEHOLDER) return false;
+  if (isUnfilledTemplatePlaceholder(stripped)) return false;
   if (isPathOnlyPointer(stripped)) return false;
   if (detectJdSectionMarker(content)) return false;
   return stripped.length >= MIN_ARCHIVE_CHARS;
@@ -384,7 +501,10 @@ export function classifyReportsByTrackerState(trackerPath, statesPath) {
     // case, same as "no row at all": leave it OUT of the map so the caller
     // defaults it to 'live' rather than guessing which row is authoritative.
     if (matches.length !== 1) continue;
-    const canonicalLabel = resolveCanonicalState(matches[0].status, states);
+    // A legacy cell keeps a date beside its state (`Rejected 2026-06-01`).
+    // Every other reader strips that decoration first; without it a closed
+    // application read as unresolved and its report as still live.
+    const canonicalLabel = resolveCanonicalState(stripStatusDecoration(matches[0].status), states);
     if (canonicalLabel && RETROACTIVE_TERMINAL_LABELS.has(canonicalLabel)) {
       classification.set(num, 'terminal');
     }
@@ -465,6 +585,18 @@ export function mapTrackerCaptureLinks(trackerPath, jdsDir) {
 }
 
 // --- Core check ---
+// A gambit (create-a-role) report has no posting: its header says
+// `**URL:** N/A (no posting)` and the role it evaluates is the synthetic JD the
+// report itself carries in `## G1) The Synthetic Role` (modes/gambit.md). There
+// is no third-party text to archive and nothing that can go stale, so it is out
+// of scope for this check. Only the `**Mode:** gambit` line in the report header
+// counts: the header ends at the first `## ` heading, so a standard report that
+// quotes that line further down (a fenced example, say) is still checked.
+export function isGambitReport(content) {
+  const header = content.split(/^## /m)[0];
+  return /^\*\*Mode:\*\*[ \t]*gambit\b/im.test(header);
+}
+
 // Pure function over an already-resolved reports/jds directory pair, so the
 // self-test runs entirely on its own fixtures. `trackerPath`/`statesPath` are
 // optional — omitting trackerPath (or pointing it at a file that doesn't
@@ -498,6 +630,7 @@ export function checkJdArchive(reportsDir, jdsDir, { trackerPath = null, statesP
     }
 
     if (hasEmbeddedJdArchive(content)) continue;
+    if (isGambitReport(content)) continue; // no posting exists to archive
 
     const meta = parseReportFilename(file);
     let capture = null;
@@ -560,7 +693,9 @@ export const hasMissingArchive = (findings) => findings.some((f) => f.type === '
 // a real counterparty and a real history, so having no record of what the role
 // asked for is a hole in the candidate's own archive — distinct from `SKIP` /
 // `Evaluated`, which were never applied to and are out of scope here.
-const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Interview', 'Offer', 'Hired', 'Rejected']);
+// Assessment (#4317) sits between Responded and Interview: the application is
+// out, and the employer has answered with a test.
+const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Assessment', 'Interview', 'Offer', 'Hired', 'Rejected']);
 
 /**
  * Applications that were SENT but have no archive of any kind.
@@ -604,7 +739,7 @@ export function findUnarchivedApplications(trackerPath, reportsDir, jdsDir, stat
   for (const line of lines) {
     const row = parseTrackerRow(line, colmap);
     if (!row) continue;
-    const label = resolveCanonicalState(row.status, states);
+    const label = resolveCanonicalState(stripStatusDecoration(row.status), states);
     if (!label || !SUBMITTED_LABELS.has(label)) continue;
 
     // Same fallback as mapTrackerCaptureLinks: a Report cell pointing straight
@@ -717,6 +852,51 @@ function runSelfTest() {
     "## Job Description (archived verbatim)\n(the posting's full text, pasted verbatim — see requirement below)\n\n## Machine Summary"),
     'hasEmbeddedJdArchive rejects the unfilled modes/oferta.md template placeholder even though it exceeds MIN_ARCHIVE_CHARS by length alone (CodeRabbit, PR #2791)');
   check(!hasEmbeddedJdArchive(
+    "## Job Description (archived verbatim)\n(the posting's full text,\n   pasted verbatim — see requirement below)\n\n## Machine Summary"),
+    'hasEmbeddedJdArchive rejects the English placeholder when it was re-wrapped on paste');
+  check(!hasEmbeddedJdArchive(
+    '## Job Description (archived verbatim)\nPosted: 2026-10-20 (shown as 1 week ago)\n（职位描述全文，\n逐字粘贴——见下方要求）\n\n## Machine Summary'),
+    'hasEmbeddedJdArchive rejects a Chinese placeholder re-wrapped between two CJK characters, under a Posted line that lifts it past MIN_ARCHIVE_CHARS (CodeRabbit, PR #5926)');
+  check(!hasEmbeddedJdArchive(
+    '## Job Description (archived verbatim)\n（职位描述全文，逐字粘贴——见下方要求）\n\n## Machine Summary'),
+    'hasEmbeddedJdArchive rejects the unfilled modes/zh/oferta.md placeholder, read from the template itself (full-width parentheses)');
+  check(!hasEmbeddedJdArchive(
+    '## Job Description (archived verbatim)\n(der vollständige Text der Stellenanzeige, wortgleich eingefügt — siehe Anforderung unten)\n\n## Machine Summary'),
+    'hasEmbeddedJdArchive rejects the unfilled modes/de/angebot.md placeholder, read from the template itself');
+  check(!hasEmbeddedJdArchive(
+    '## Job Description (archived verbatim)\nPosted: 3 days ago\n(der vollständige Text der Stellenanzeige, wortgleich eingefügt — siehe Anforderung unten)\n\n## Machine Summary'),
+    'hasEmbeddedJdArchive rejects a placeholder left under a filled-in "Posted:" line (CodeRabbit, PR #5926)');
+  check(!hasEmbeddedJdArchive(
+    "## Job Description (archived verbatim)\nPosted: not visible in source\n(the posting's full text, pasted verbatim — see requirement below)\n\n## Machine Summary"),
+    'hasEmbeddedJdArchive rejects the English placeholder under a "Posted: not visible in source" line');
+  check(hasEmbeddedJdArchive(
+    '## Job Description (archived verbatim)\nPosted: 3 days ago\nWe are looking for a Senior Widget Engineer to join our growing platform team.\n\n## Machine Summary'),
+    'hasEmbeddedJdArchive still credits real JD text under a "Posted:" line');
+  {
+    // A locale added after this checker was written is picked up from its
+    // template alone: no list in the checker to update.
+    const modesDir = mkdtempSync(join(tmpdir(), 'jd-archive-placeholders-'));
+    try {
+      mkdirSync(join(modesDir, 'tr'));
+      writeFileSync(join(modesDir, 'tr', 'is-ilani.md'),
+        '```markdown\n## Job Description (archived verbatim)\n(ilanın tam metni, olduğu gibi yapıştırılır — aşağıdaki gereksinime bakın)\n```\n');
+      mkdirSync(join(modesDir, 'xx'));
+      writeFileSync(join(modesDir, 'xx', 'guide.md'),
+        '## Job Description (archived verbatim)\nThis heading is followed by prose, not a placeholder, so nothing is collected.\n');
+      const found = collectTemplatePlaceholders(modesDir);
+      check(found.has(normalizePlaceholder('(ilanın tam metni, olduğu gibi yapıştırılır — aşağıdaki gereksinime bakın)')),
+        'collectTemplatePlaceholders reads a Turkish placeholder from a modes/tr template');
+      check(found.has(normalizePlaceholder("(the posting's full text, pasted verbatim — see requirement below)")),
+        'collectTemplatePlaceholders always keeps the English placeholder');
+      check(found.size === 2,
+        'collectTemplatePlaceholders collects only parenthesized lines directly under the heading');
+      check(collectTemplatePlaceholders(join(modesDir, 'missing')).size === 1,
+        'collectTemplatePlaceholders falls back to the English placeholder when modes/ cannot be read');
+    } finally {
+      rmSync(modesDir, { recursive: true, force: true });
+    }
+  }
+  check(!hasEmbeddedJdArchive(
     '## Job Description (archived verbatim)\n\nSee jds/042-acme-corp-2026-01-15.md for the full archive (archive-posting.mjs --report=042).\n\n## Machine Summary'),
     'hasEmbeddedJdArchive does not credit a path-only pointer sentence as embedded text, even though it clears MIN_ARCHIVE_CHARS by length alone — the pointer must resolve via findCaptureForReport instead (CodeRabbit, PR #2791)');
   check(hasEmbeddedJdArchive(
@@ -725,6 +905,41 @@ function runSelfTest() {
   check(hasEmbeddedJdArchive(
     '## Job Description (archived verbatim)\n\nThis role owns curriculum design end to end, including SCORM packaging and LMS rollout. See jds/legacy-notes.md for historical context on the prior version of this posting.\n\n## Machine Summary'),
     'hasEmbeddedJdArchive credits substantive JD prose even when it also mentions a jds/*.md path in passing — the section is not JUST the canonical pointer sentence, so it is read as archived text, not a pointer (CodeRabbit, PR #2791 round 4)');
+
+  // --- Gambit reports carry a synthetic JD, there is no posting to archive ---
+  check(isGambitReport('# Gambit: Acme — Widget Engineer\n\n**Date:** 2026-01-15\n**Mode:** gambit (speculative / create-a-role)\n'),
+    'isGambitReport recognizes the gambit header line');
+  check(!isGambitReport('# Evaluation: Acme\n\n**URL:** https://example.com\n'),
+    'isGambitReport is false for a standard evaluation report');
+  check(!isGambitReport('# Evaluation: Acme\n\nThe gambit mode is discussed in the notes.\n'),
+    'isGambitReport needs the **Mode:** header, not the bare word');
+  check(!isGambitReport('# Evaluation: Acme\n\n**URL:** https://example.com\n\n## Notes\n\n```\n**Mode:** gambit\n```\n'),
+    'isGambitReport ignores a **Mode:** gambit line quoted in the report body');
+  {
+    const gDir = mkdtempSync(join(tmpdir(), 'check-jd-archive-gambit-'));
+    try {
+      mkdirSync(join(gDir, 'reports'), { recursive: true });
+      writeFileSync(join(gDir, 'reports', '001-acme-2026-01-15.md'), [
+        '# Gambit: Acme — Widget Engineer',
+        '',
+        '**Mode:** gambit (speculative / create-a-role)',
+        '**URL:** N/A (no posting)',
+        '',
+        '## G1) The Synthetic Role',
+        '> Synthetic role — drafted as a proposal. Acme has not posted this role.',
+      ].join('\n'));
+      writeFileSync(join(gDir, 'reports', '002-globex-2026-01-16.md'),
+        '# Evaluation: Globex — Engineer\n\n**URL:** https://example.com/jobs/globex\n');
+      writeFileSync(join(gDir, 'reports', '003-initech-2026-01-17.md'),
+        '# Evaluation: Initech — Engineer\n\n**URL:** https://example.com/jobs/initech\n\n## Notes\n\n```\n**Mode:** gambit\n```\n');
+      const gResult = checkJdArchive(join(gDir, 'reports'), join(gDir, 'jds'));
+      check(gResult.findings.length === 2
+          && gResult.findings.map((f) => f.file).sort().join() === '002-globex-2026-01-16.md,003-initech-2026-01-17.md',
+        'a gambit report is not flagged for a missing JD archive, a standard report without one still is, even when it quotes the gambit header line in its body');
+    } finally {
+      rmSync(gDir, { recursive: true, force: true });
+    }
+  }
 
   // --- Fetch-failure / non-content markers (#3829) ---
   // A LinkedIn-style login wall clears MIN_ARCHIVE_CHARS comfortably on
@@ -1140,23 +1355,57 @@ function runSelfTest() {
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
 if (isMainModule(import.meta.url)) {
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(USAGE);
-    process.exit(0);
+  const args = process.argv.slice(2);
+  validateFlags(args, KNOWN_FLAGS, USAGE, {
+    valueFlags: PATH_FLAGS,
+    requireOperand: true,
+    usageExitCode: 2,
+  });
+
+  for (const flag of PATH_FLAGS) {
+    if (flagValue(args, flag) === '') {
+      console.error(`check-jd-archive: ${flag} requires a path`);
+      process.exit(2);
+    }
   }
 
-  if (selfTestMode) {
+  if (args.includes('--self-test')) {
     runSelfTest();
+  }
+
+  const reportsDirArg = flagValue(args, '--reports-dir');
+  const jdsDirArg = flagValue(args, '--jds-dir');
+  const trackerArg = args.includes('--no-tracker') ? null : flagValue(args, '--tracker');
+
+  // Missing explicit report or tracker paths would silently skip selected data.
+  // A missing capture directory is allowed because reports may embed their JDs.
+  for (const [flag, value] of [['--reports-dir', reportsDirArg], ['--tracker', trackerArg]]) {
+    if (value && !existsSync(value)) {
+      console.error(`check-jd-archive: ${flag} not found: ${value}`);
+      process.exit(2);
+    }
+  }
+
+  if (reportsDirArg) {
+    try {
+      readdirSync(reportsDirArg);
+    } catch (error) {
+      const message = error.code === 'ENOTDIR'
+        ? `--reports-dir is not a directory: ${reportsDirArg}`
+        : `cannot read --reports-dir ${reportsDirArg}: ${error.message}`;
+      console.error(`check-jd-archive: ${message}`);
+      process.exit(2);
+    }
   }
 
   const reportsDir = reportsDirArg || DEFAULT_REPORTS_DIR;
   const jdsDir = jdsDirArg || DEFAULT_JDS_DIR;
-  const trackerPath = noTrackerMode ? null : (trackerArg || DEFAULT_TRACKER_PATH);
+  const trackerPath = trackerArg === null ? null : (trackerArg ?? DEFAULT_TRACKER_PATH);
 
   const result = checkJdArchive(reportsDir, jdsDir, { trackerPath });
   const unarchivedApplications = findUnarchivedApplications(trackerPath, reportsDir, jdsDir);
 
-  if (summaryMode) {
+  if (args.includes('--summary')) {
     printSummary(result);
     printUnarchivedApplications(unarchivedApplications);
   } else {
@@ -1169,5 +1418,8 @@ if (isMainModule(import.meta.url)) {
     }, null, 2));
   }
 
-  process.exit(hasMissingArchive(result.findings) ? 1 : 0);
+  // process.exitCode, not process.exit(): a write to a pipe can still be
+  // queued here (it is on macOS), and process.exit() drops it, so a result
+  // over the 64 KiB pipe buffer reached an agent's shell cut off mid-JSON.
+  process.exitCode = hasMissingArchive(result.findings) ? 1 : 0;
 }

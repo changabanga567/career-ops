@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import * as yaml from "js-yaml";
-import { careerOpsRoot } from "@/lib/career-ops";
+import { loadYaml } from "@/lib/core/yaml-document.mjs";
+import { resolveCodeRoot } from "@/lib/core/code-root.mjs";
 import { CANONICAL_STATES } from "@/lib/format";
 
 /**
@@ -54,13 +54,13 @@ const FALLBACK: CanonicalState[] = CANONICAL_STATES.map((label) => ({
 const statesCache = new Map<string, { mtimeMs: number; size: number; states: CanonicalState[] }>();
 
 export function readCanonicalStates(): CanonicalState[] {
-  const file = path.join(careerOpsRoot(), "templates", "states.yml");
+  const file = path.join(resolveCodeRoot(process.cwd(), process.env), "templates", "states.yml");
   try {
     const { mtimeMs, size } = fs.statSync(file);
     const cached = statesCache.get(file);
     if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.states;
     const raw = fs.readFileSync(file, "utf8");
-    const doc = yaml.load(raw) as { states?: unknown };
+    const doc = loadYaml(raw) as { states?: unknown };
     const list = Array.isArray(doc?.states) ? doc.states : null;
     if (list && list.length) {
       const parsed: CanonicalState[] = [];

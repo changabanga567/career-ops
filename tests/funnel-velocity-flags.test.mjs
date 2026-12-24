@@ -4,7 +4,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,8 @@ import { describeSpawn } from './helpers/describe-spawn.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SCRIPT = join(ROOT, 'funnel-velocity.mjs');
-const SANDBOX = mkdtempSync(join(tmpdir(), 'career-ops-funnel-flags-'));
+// realpath: the tracker path is canonicalized, and macOS tmpdir is a /var -> /private/var symlink.
+const SANDBOX = realpathSync(mkdtempSync(join(tmpdir(), 'career-ops-funnel-flags-')));
 const NO_TRACKER = join(SANDBOX, 'applications.md');
 const NO_BENCHMARKS = join(SANDBOX, 'benchmarks.yml');
 
@@ -54,28 +55,28 @@ test('help exits before reading report inputs', () => {
 
 test('an unknown flag exits 1 and names the flag', () => {
   const result = runFunnel('--bogus');
-  assert.equal(result.status, 1, `expected exit 1, got ${result.status}: ${result.all}`);
+  assert.equal(result.status, 1, describeSpawn(result, `expected exit 1, got ${result.status}`));
   assert.match(result.stderr, /unrecognized flag\(s\): --bogus/);
   assert.match(result.stderr, /Valid flags:/);
 });
 
 test('--help plus an unknown flag still fails', () => {
   const result = runFunnel('--help', '--bogus');
-  assert.equal(result.status, 1, `expected exit 1, got ${result.status}: ${result.all}`);
+  assert.equal(result.status, 1, describeSpawn(result, `expected exit 1, got ${result.status}`));
   assert.match(result.stderr, /unrecognized flag\(s\): --bogus/);
   assert.doesNotMatch(result.stdout, /Usage:/);
 });
 
 test('--benchmarks=value is recognized and reaches normal validation', () => {
   const result = runFunnel(`--benchmarks=${NO_BENCHMARKS}`);
-  assert.equal(result.status, 1, `expected missing benchmark to fail, got ${result.status}: ${result.all}`);
+  assert.equal(result.status, 1, describeSpawn(result, `expected missing benchmark to fail, got ${result.status}`));
   assert.match(result.stderr, /Cannot read benchmarks/i);
   assert.doesNotMatch(result.stderr, /unrecognized flag/i);
 });
 
 test('--benchmarks without a value is rejected instead of using the default', () => {
   const result = runFunnel('--benchmarks');
-  assert.equal(result.status, 1, `expected exit 1, got ${result.status}: ${result.all}`);
+  assert.equal(result.status, 1, describeSpawn(result, `expected exit 1, got ${result.status}`));
   assert.match(result.stderr, /--benchmarks requires a value/);
 });
 

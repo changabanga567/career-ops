@@ -5,8 +5,10 @@ import { Edit3, Loader2, X } from "lucide-react";
 import type { ScheduledJob, ScanEngine } from "@/lib/scheduled-jobs";
 import { DEFAULT_FILTERS, type ExploreFilters } from "@/lib/explore";
 import { FilterBuilder } from "@/components/explore/filter-builder";
-import { ScheduledOverlay } from "./scheduled-overlay";
+import { Modal } from "@/components/ui/modal";
+import { WeekdayPicker } from "@/components/scheduled-scans/weekday-picker";
 import { cadenceMinimum, cadenceValueForUnit, updateScheduledJobRequest } from "@/lib/scheduled-job-client.mjs";
+import { FILTER_FALLBACK_NOTE, scanEngineLabel } from "@/lib/schedule-label.mjs";
 
 export function EditJobModal({
   job,
@@ -23,6 +25,7 @@ export function EditJobModal({
   const [engine, setEngine] = useState<ScanEngine>("full");
   const [every, setEvery] = useState(6);
   const [unit, setUnit] = useState<"minutes" | "hours" | "days">("hours");
+  const [weekdays, setWeekdays] = useState<number[]>([]);
   const [filters, setFilters] = useState<ExploreFilters>({ ...DEFAULT_FILTERS, ats: [...DEFAULT_FILTERS.ats] });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -34,6 +37,7 @@ export function EditJobModal({
       setEngine(job.engine || "full");
       setEvery(job.every || 6);
       setUnit(job.unit || "hours");
+      setWeekdays(job.weekdays || []);
       // Merge job's persisted filters on top of defaults so all fields are defined
       setFilters({
         ...DEFAULT_FILTERS,
@@ -62,6 +66,7 @@ export function EditJobModal({
         engine,
         every,
         unit,
+        weekdays,
         filters,
       });
 
@@ -75,10 +80,10 @@ export function EditJobModal({
   };
 
   return (
-    <ScheduledOverlay isOpen={isOpen} onClose={onClose} titleId="edit-scheduled-scan-title" initialFocusRef={nameRef} panelClassName="max-w-2xl">
+    <Modal isOpen={isOpen} onClose={onClose} labelledBy="edit-scheduled-scan-title" initialFocusRef={nameRef} panelClassName="max-w-2xl">
         <div className="flex items-center justify-between border-b border-border pb-4">
           <div className="flex items-center gap-2.5">
-            <div className="grid size-9 place-items-center rounded-xl bg-brand-soft text-brand">
+            <div className="grid size-9 place-items-center rounded-xl bg-brand-soft text-brand-text">
               <Edit3 className="size-5" />
             </div>
             <div>
@@ -114,14 +119,14 @@ export function EditJobModal({
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-[13px] font-medium text-foreground">Scan Engine</label>
+              <label className="mb-1 block text-[13px] font-medium text-foreground">Where to check</label>
               <select
                 value={engine}
                 onChange={(e) => setEngine(e.target.value as ScanEngine)}
                 className="w-full rounded-xl border border-border bg-surface-hover/60 px-3.5 py-2 text-sm text-foreground outline-none focus:border-brand/60"
               >
-                <option value="full">Full ATS Dataset Sweep</option>
-                <option value="portals">Zero-Token Portals.yml</option>
+                <option value="full">{scanEngineLabel("full")}</option>
+                <option value="portals">{scanEngineLabel("portals")}</option>
               </select>
             </div>
 
@@ -152,9 +157,12 @@ export function EditJobModal({
             </div>
           </div>
 
+          <WeekdayPicker value={weekdays} onChange={setWeekdays} />
+
           {/* ─── Reuse FilterBuilder from Explore ─── */}
           <div className="rounded-xl border border-border bg-surface/30 p-4">
             <FilterBuilder filters={filters} onChange={setFilters} />
+            <p className="mt-3 text-xs text-muted">{FILTER_FALLBACK_NOTE}</p>
           </div>
 
           {/* ─── Actions ─── */}
@@ -176,6 +184,6 @@ export function EditJobModal({
             </button>
           </div>
         </form>
-    </ScheduledOverlay>
+    </Modal>
   );
 }

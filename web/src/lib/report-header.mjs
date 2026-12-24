@@ -8,6 +8,7 @@ const FIELD_KEYS = {
   legitimacy: "Legitimacy",
   legitimidad: "Legitimacy",
   pdf: "PDF",
+  "evaluation scope": "Evaluation scope",
 };
 
 const DECISION_LABELS = {
@@ -39,10 +40,28 @@ function fieldName(raw) {
   return undefined;
 }
 
+function normalizeNewlines(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
 export function readReport(md) {
-  const lines = md.split("\n");
+  const normalized = normalizeNewlines(md);
+  const lines = normalized.split("\n");
   let cut = lines.findIndex((l, i) => i > 0 && (/^\s*-{3,}\s*$/.test(l) || /^##\s/.test(l)));
-  if (cut === -1) cut = Math.min(lines.length, 10);
+  if (cut === -1) {
+    // No section break. Keep a leading title and **Field:** lines as the
+    // header, and leave the rest of the file in the body. A hard stop at
+    // line 10 dropped the opening of a report that has neither rule.
+    cut = 0;
+    while (cut < lines.length) {
+      const line = lines[cut];
+      if (line.trim() === "" || /^#\s+/.test(line) || /^\s*\*\*.+?:\*\*/.test(line)) {
+        cut += 1;
+        continue;
+      }
+      break;
+    }
+  }
 
   const headerLines = lines.slice(0, cut);
   let bodyStart = cut;
@@ -68,5 +87,5 @@ export function readReport(md) {
     fields.push({ label, value });
   }
 
-  return { title, fields, legitimacy, body: body || md };
+  return { title, fields, legitimacy, body: body || normalized };
 }

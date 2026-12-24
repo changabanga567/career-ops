@@ -5,9 +5,11 @@ import { ArrowDown, ArrowUp, Eye, EyeOff, Loader2, Pencil, Plus, Sparkles, Trian
 import { readSavedCliId } from "@/lib/saved-cli";
 import { cn } from "@/lib/cn";
 import { arrange } from "@/lib/cv-studio/html-blocks.mjs";
-import { bulletShown, wordDiff, type StudioAction, type StudioBullet, type StudioEdits, type StudioItem, type StudioSection } from "@/lib/cv-studio/studio.mjs";
+import { bulletShown, restoredId, wordDiff, type StudioAction, type StudioBullet, type StudioEdits, type StudioItem, type StudioSection } from "@/lib/cv-studio/studio.mjs";
 
 type Dispatch = (a: StudioAction) => void;
+/** A bullet the tailor dropped and the user added back; `index` points into the item's `restorable`. */
+type AddedRow = { id: string; index: number; text: string };
 
 // Below this overlap a word diff is mostly red and green; the original reads better as its own line.
 const REWRITE_FLOOR = 0.45;
@@ -54,7 +56,7 @@ export function SectionCard({ section, siblings, first, last, ...common }: Commo
               key={t.id}
               aria-pressed={!hidden.has(t.id)}
               onClick={() => dispatch({ type: "toggle", id: t.id })}
-              className={cn("rounded-full border px-2.5 py-0.5 text-xs transition-colors", hidden.has(t.id) ? "border-dashed border-border text-faint line-through" : "border-brand/30 bg-brand-soft text-brand")}
+              className={cn("rounded-full border px-2.5 py-0.5 text-xs transition-colors", hidden.has(t.id) ? "border-dashed border-border text-faint line-through" : "border-brand/30 bg-brand-soft text-brand-text")}
             >
               {t.label}
             </button>
@@ -75,8 +77,12 @@ export function SectionCard({ section, siblings, first, last, ...common }: Commo
 function ItemBlock({ item, section, siblings, first, last, ...common }: Common & { item: StudioItem; section: StudioSection; siblings: string[]; first: boolean; last: boolean }) {
   const { hidden, dispatch, edits } = common;
   const isHidden = hidden.has(item.id);
-  const bullets = arrange(item.bullets, edits.order[item.id]);
   const restored = edits.restored[item.id] ?? [];
+  // Added-back bullets join the tailored ones in one ordered list, so they move like any other.
+  const added: AddedRow[] = restored.filter((idx) => item.restorable[idx]).map((idx) => ({ id: restoredId(item.id, idx), index: idx, text: item.restorable[idx].text }));
+  const rows = arrange([...item.bullets, ...added] as (StudioBullet | AddedRow)[], edits.order[item.id]);
+  const rowIds = rows.map((r) => r.id);
+  const movable = item.kind === "entry";
   const showHeader = item.kind === "entry";
   return (
     <div className={cn("py-2", isHidden && "opacity-50")}>
@@ -89,24 +95,27 @@ function ItemBlock({ item, section, siblings, first, last, ...common }: Common &
       )}
       {!isHidden && (
         <ul className="mt-1 space-y-1.5">
-          {bullets.map((b, k) => (
-            <BulletRow key={b.id} bullet={b} parent={item.id} siblings={bullets.map((x) => x.id)} first={k === 0} last={k === bullets.length - 1} movable={item.kind === "entry"} {...common} />
-          ))}
-          {item.restorable.map((r, idx) =>
-            restored.includes(idx) ? (
-              <li key={`r${idx}`} className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm">
-                <span className="flex-1 text-foreground">{r.text}</span>
-                <button className={iconButton} aria-label="Remove the added-back bullet" onClick={() => dispatch({ type: "unrestore", item: item.id, index: idx })}>
+          {rows.map((b, k) =>
+            "index" in b ? (
+              <li key={b.id} data-bullet={b.id} className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm">
+                <span className="flex-1 text-foreground">{b.text}</span>
+                {movable && <MoveButtons parent={item.id} id={b.id} siblings={rowIds} first={k === 0} last={k === rows.length - 1} dispatch={dispatch} label="added-back bullet" />}
+                <button className={iconButton} aria-label="Remove the added-back bullet" onClick={() => dispatch({ type: "unrestore", item: item.id, index: b.index })}>
                   <Undo2 className="size-3.5" />
                 </button>
               </li>
             ) : (
+              <BulletRow key={b.id} bullet={b} parent={item.id} siblings={rowIds} first={k === 0} last={k === rows.length - 1} movable={movable} {...common} />
+            ),
+          )}
+          {item.restorable.map((r, idx) =>
+            restored.includes(idx) ? null : (
               <li key={`r${idx}`} className="flex items-start gap-2 rounded-lg border border-dashed border-border px-3 py-2 text-sm text-faint">
                 <span className="flex-1">
                   <span className="mr-1.5 text-[10px] font-medium uppercase tracking-wide">Dropped by the tailor</span>
                   {r.text}
                 </span>
-                <button className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted hover:border-brand/40 hover:text-brand" onClick={() => dispatch({ type: "restore", item: item.id, index: idx })}>
+                <button className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted hover:border-brand/40 hover:text-brand-text" onClick={() => dispatch({ type: "restore", item: item.id, index: idx })}>
                   <Plus className="size-3" /> Add back
                 </button>
               </li>
@@ -176,13 +185,13 @@ function BulletRow({ n, bullet, parent, siblings, first, last, movable, edits, h
       )}
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         {bullet.change === "new" && shown.source === "tailored" && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300" title="No matching bullet in cv.md. Make sure it is true before you send it.">
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-800 dark:text-amber-300" title="No matching bullet in cv.md. Make sure it is true before you send it.">
             <TriangleAlert className="size-3" /> Not in your base CV
           </span>
         )}
         {shown.source === "tailored" &&
           bullet.drivenBy.map((k) => (
-            <span key={k} className="rounded-full bg-brand-soft px-2 py-0.5 text-[11px] text-brand" title="Job keyword this rewrite added">
+            <span key={k} className="rounded-full bg-brand-soft px-2 py-0.5 text-[11px] text-brand-text" title="Job keyword this rewrite added">
               +{k}
             </span>
           ))}
@@ -196,7 +205,7 @@ function BulletRow({ n, bullet, parent, siblings, first, last, movable, edits, h
                 role="radio"
                 aria-checked={shown.source === kind}
                 onClick={() => dispatch({ type: "use", id: bullet.id, use: { kind } })}
-                className={cn("rounded-full px-2 py-0.5 transition-colors", shown.source === kind ? "bg-brand-soft font-medium text-brand" : "text-muted hover:text-foreground")}
+                className={cn("rounded-full px-2 py-0.5 transition-colors", shown.source === kind ? "bg-brand-soft font-medium text-brand-text" : "text-muted hover:text-foreground")}
               >
                 {kind === "tailored" ? "Tailored" : "Original"}
               </button>
@@ -237,7 +246,7 @@ function RewritePanel({ n, bullet, current, onUse }: { n: string; bullet: Studio
     setProposal({ kind: "running" });
     try {
       const r = await fetch(`/api/cv-studio/${encodeURIComponent(n)}/rewrite`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bulletId: bullet.id, instruction: text, cliId }) });
-      const body = (await r.json()) as { text?: string; keywords?: string[]; warning?: string | null; error?: string };
+      const body = (await r.json().catch(() => ({}))) as { text?: string; keywords?: string[]; warning?: string | null; error?: string };
       setProposal(r.ok && body.text ? { kind: "ready", text: body.text, keywords: body.keywords ?? [], warning: body.warning ?? null } : { kind: "failed", error: body.error ?? "The rewrite failed." });
     } catch {
       setProposal({ kind: "failed", error: "The rewrite failed. Is the dashboard still running?" });
@@ -266,7 +275,7 @@ function RewritePanel({ n, bullet, current, onUse }: { n: string; bullet: Studio
       </form>
       <div className="mt-1.5 flex flex-wrap gap-1">
         {QUICK.map((q) => (
-          <button key={q} type="button" disabled={proposal.kind === "running"} onClick={() => { setInstruction(q); run(q); }} className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted hover:border-brand/40 hover:text-brand disabled:opacity-50">
+          <button key={q} type="button" disabled={proposal.kind === "running"} onClick={() => { setInstruction(q); run(q); }} className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted hover:border-brand/40 hover:text-brand-text disabled:opacity-50">
             {q}
           </button>
         ))}

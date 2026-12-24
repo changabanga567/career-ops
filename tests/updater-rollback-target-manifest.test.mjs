@@ -8,6 +8,7 @@
  * a target-only file replaced by a directory.
  */
 
+import { execFileSync } from 'node:child_process';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -22,13 +23,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MANIFEST_MODULE,
   MANIFEST_USER_PATH_OVERLAPS,
   isSafeManifestPath,
   manifestTreeFiles,
+  pruneOldBackupBranches,
   pruneStaleTargetRefs,
   targetRefForBackup,
 } from '../update-system.mjs';
-import { fail, makeUpdaterRepo, pass, rmSync } from './helpers.mjs';
+import { fail, makeUpdaterRepo, pass, rmSync, sealProcessGitEnv } from './helpers.mjs';
+import { refused } from './helpers/refusal.mjs';
+
+sealProcessGitEnv();
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const updaterSource = readFileSync(join(ROOT, 'update-system.mjs'), 'utf8');
@@ -226,6 +232,94 @@ function rejectedBy(fn) {
   }
 }
 
+// ── 5b. Old backup branches are deleted; what a user or rollback needs is kept ──
+{
+  const { dir, g, ctx } = makeUpdaterRepo({ prefix: 'co-backup-retention-' });
+  const linked = mkdtempSync(join(tmpdir(), 'co-backup-retention-wt-'));
+  try {
+    writeFileSync(join(dir, 'seed.txt'), 'seed\n');
+    g('add', 'seed.txt');
+    g('commit', '-qm', 'seed');
+    const commit = g('rev-parse', 'HEAD');
+    const name = (n, version = '1.2.3') => `backup-pre-update-${version}-2026090${n}T120000Z`;
+    const addBackup = (branch) => {
+      g('branch', branch, commit);
+      g('update-ref', targetRefForBackup(branch), commit);
+    };
+    const hasRef = (ref) => {
+      try { g('show-ref', '--verify', '--quiet', ref); return true; }
+      catch { return false; }
+    };
+    const hasBranch = (branch) => hasRef(`refs/heads/${branch}`);
+
+    // The version sorts against the date, so ordering by name would keep the wrong ones.
+    const backups = [name(1, '9.0.0'), name(2, '8.0.0'), name(3), name(4), name(5), name(6)];
+    backups.forEach(addBackup);
+    const handNamed = [
+      'backup-pre-update-manual',
+      'backup-pre-update-1.2.3',
+      `${name(1)}-keep`,
+      `my-${name(1)}`,
+    ];
+    handNamed.forEach((branch) => g('branch', branch, commit));
+    g('worktree', 'add', '-q', join(linked, 'wt'), backups[0]);
+    g('checkout', '-q', backups[1]);
+
+    const deleted = pruneOldBackupBranches(ctx);
+    check(
+      JSON.stringify(deleted) === JSON.stringify([backups[2]])
+        && !hasBranch(backups[2]) && !hasRef(targetRefForBackup(backups[2])),
+      'a backup branch beyond the newest 3 is deleted with its target ref',
+      `wrong branches deleted: ${JSON.stringify(deleted)}`,
+    );
+    check(
+      backups.slice(3).every((branch) => hasBranch(branch) && hasRef(targetRefForBackup(branch))),
+      'the newest 3 backups keep their branch and target ref',
+      'a retained backup or its target ref was removed',
+    );
+    check(
+      hasBranch(backups[0]) && hasBranch(backups[1]),
+      'an old backup checked out here or in a linked worktree is kept',
+      'a checked-out backup branch was deleted',
+    );
+    check(
+      handNamed.every(hasBranch),
+      'hand-named branches that only resemble a backup survive',
+      `a hand-named branch was deleted: ${handNamed.filter((branch) => !hasBranch(branch)).join(', ')}`,
+    );
+
+    g('checkout', '-q', 'HEAD~0');
+    g('update-ref', '-d', targetRefForBackup(backups[4]));
+    g('update-ref', '-d', targetRefForBackup(backups[5]));
+    pruneOldBackupBranches(ctx, 0);
+    check(
+      hasBranch(backups[5]) && hasBranch(backups[3]) && !hasBranch(backups[4]),
+      'retention never drops the newest backup or the one rollback would restore',
+      'retention removed the newest backup or the newest paired one',
+    );
+
+    // Same stamp: the commit date decides, and here it runs against the name order.
+    const tied = ['1.0.0', '2.0.0', '3.0.0', '4.0.0'].map((version) => name(9, version));
+    tied.forEach((branch, i) => {
+      const date = `2026-09-09T12:00:0${i}Z`;
+      const tip = execFileSync('git', ['commit-tree', `${commit}^{tree}`, '-m', 'backup'], {
+        cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date },
+      }).trim();
+      g('branch', branch, tip);
+      g('update-ref', targetRefForBackup(branch), tip);
+    });
+    pruneOldBackupBranches(ctx);
+    check(
+      JSON.stringify(tied.map(hasBranch)) === JSON.stringify([false, true, true, true]),
+      'backups with the same stamp are kept in the order rollback lists them',
+      `wrong same-stamp backups kept: ${JSON.stringify(tied.map(hasBranch))}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(linked, { recursive: true, force: true });
+  }
+}
+
 // ── 6. Tree expansion yields concrete, safe files only ──
 {
   const { dir, g, ctx } = makeUpdaterRepo({
@@ -296,13 +390,30 @@ function rejectedBy(fn) {
   }
 }
 
-function sourceWithManifest(paths) {
-  const declaration = /((?:export\s+)?const SYSTEM_PATHS\s*=\s*)\[[\s\S]*?\n\];/;
-  if (!declaration.test(updaterSource)) {
-    throw new Error('fixture could not locate the SYSTEM_PATHS declaration');
+const manifestBody = (paths) => `[\n${paths.map((path) => `  ${JSON.stringify(path)},`).join('\n')}\n];`;
+
+/**
+ * Write a commit's updater and SYSTEM_PATHS in the given layout.
+ *
+ * 'module' is the layout since #5554: the real updater beside a
+ * lib/update-manifest.mjs that lists `paths` and, like the real one, itself.
+ * 'legacy' is the layout before it: no module, and the list as the first
+ * SYSTEM_PATHS literal in update-system.mjs, which is what an older updater's
+ * manifest looks like to extractArrayFromSource.
+ */
+function putManifest(dir, paths, layout = 'module') {
+  if (layout === 'legacy') {
+    const declaration = /(const SYSTEM_PATHS\s*=\s*)\[[\s\S]*?\n\s*\];/;
+    if (!declaration.test(updaterSource)) {
+      throw new Error('fixture could not locate the SYSTEM_PATHS declaration');
+    }
+    put(dir, 'update-system.mjs', updaterSource.replace(declaration, `$1${manifestBody(paths)}`));
+    rmSync(join(dir, ...MANIFEST_MODULE.split('/')), { force: true });
+    return;
   }
-  const body = `[\n${paths.map((path) => `  ${JSON.stringify(path)},`).join('\n')}\n];`;
-  return updaterSource.replace(declaration, `$1${body}`);
+  const listed = paths.includes(MANIFEST_MODULE) ? paths : [...paths, MANIFEST_MODULE];
+  put(dir, 'update-system.mjs', updaterSource);
+  put(dir, MANIFEST_MODULE, `export const SYSTEM_PATHS = ${manifestBody(listed)}\nObject.freeze(SYSTEM_PATHS);\n`);
 }
 
 function put(dir, path, bytes) {
@@ -320,21 +431,20 @@ function rollbackChildEnv() {
   return env;
 }
 
-function runRollback(dir, timeout = 30_000) {
-  return spawnSync(process.execPath, ['update-system.mjs', 'rollback'], {
+function runRollback(dir, timeout = 30_000, extraEnv = {}, args = []) {
+  return spawnSync(process.execPath, ['update-system.mjs', 'rollback', ...args], {
     cwd: dir,
     encoding: 'utf8',
     timeout,
-    env: rollbackChildEnv(),
+    env: { ...rollbackChildEnv(), ...extraEnv },
   });
 }
 
 // Long names, so a couple of hundred files overflow the 32,767-character
-// Windows command line when passed as one argv. Rollback restores one file per
-// git call, so the count is kept low and the length is carried by the names.
+// Windows command line when passed as one argv.
 const bulkFile = (i) => `system/nested/bulk/${'argv-length-'.repeat(11)}${String(i).padStart(4, '0')}.txt`;
 
-function seedRollbackRepo(prefix, { paired, fetchTarget, targetChangesPreExisting = false, bulkFiles = 0 }) {
+function seedRollbackRepo(prefix, { paired, fetchTarget, targetChangesPreExisting = false, bulkFiles = 0, backupLayout = 'module' }) {
   const fixture = makeUpdaterRepo({ prefix });
   const { dir, g } = fixture;
   const backup = paired
@@ -354,7 +464,7 @@ function seedRollbackRepo(prefix, { paired, fetchTarget, targetChangesPreExistin
   ];
 
   try {
-    put(dir, 'update-system.mjs', sourceWithManifest(commonManifest));
+    putManifest(dir, commonManifest, backupLayout);
     put(dir, 'system/root.txt', 'backup root\n');
     put(dir, 'system/nested/keep.txt', 'backup nested\n');
     put(dir, 'writing-samples/README.md', 'backup scaffold\n');
@@ -367,7 +477,7 @@ function seedRollbackRepo(prefix, { paired, fetchTarget, targetChangesPreExistin
     const backupCommit = g('rev-parse', 'HEAD');
     g('branch', backup, backupCommit);
 
-    put(dir, 'update-system.mjs', sourceWithManifest(targetManifest));
+    putManifest(dir, targetManifest);
     put(dir, 'system/root.txt', 'target root\n');
     put(dir, 'system/nested/keep.txt', 'target nested\n');
     put(dir, 'system/nested/target-only.txt', 'target-only nested\n');
@@ -482,12 +592,14 @@ function readMaybe(path) {
     paired: true,
     fetchTarget: false,
   });
-  const { dir, commonManifest } = fixture;
+  const { dir, g, commonManifest } = fixture;
   try {
     // Simulate local/current manifest drift after apply. The file is covered by
     // the paired target, but not by either updater consulted for restoration;
     // its presence in the backup tree is the only proof that it is not new.
-    put(dir, 'update-system.mjs', sourceWithManifest(commonManifest));
+    // Committed, so rollback does not refuse over an edited manifest.
+    putManifest(dir, commonManifest);
+    g('commit', '-qm', 'manifest drift', '--', MANIFEST_MODULE);
 
     const result = runRollback(dir);
     check(
@@ -518,11 +630,12 @@ function readMaybe(path) {
     fetchTarget: false,
     targetChangesPreExisting: true,
   });
-  const { dir, commonManifest } = fixture;
+  const { dir, g, commonManifest } = fixture;
   try {
     // Same manifest drift as section 7, but here the target changed the file.
     // Neither restore manifest lists it; only the paired target claims it.
-    put(dir, 'update-system.mjs', sourceWithManifest(commonManifest));
+    putManifest(dir, commonManifest);
+    g('commit', '-qm', 'manifest drift', '--', MANIFEST_MODULE);
 
     const result = runRollback(dir);
     check(
@@ -569,7 +682,7 @@ function readMaybe(path) {
     'caseexisting.mjs',
   ];
   try {
-    put(dir, 'update-system.mjs', sourceWithManifest(backupManifest));
+    putManifest(dir, backupManifest);
     put(dir, 'shape-dir/backup.txt', 'backup directory child\n');
     put(dir, 'shape-leaf', 'backup leaf\n');
     put(dir, 'CaseExisting.mjs', 'backup alias bytes\n');
@@ -578,7 +691,7 @@ function readMaybe(path) {
     const backupCommit = g('rev-parse', 'HEAD');
     g('branch', backup, backupCommit);
 
-    put(dir, 'update-system.mjs', sourceWithManifest(targetManifest));
+    putManifest(dir, targetManifest);
     rmSync(join(dir, 'shape-dir'), { recursive: true, force: true });
     put(dir, 'shape-dir', 'target file\n');
     rmSync(join(dir, 'shape-leaf'), { recursive: true, force: true });
@@ -633,13 +746,13 @@ function readMaybe(path) {
   const { dir, g } = fixture;
   const backup = 'backup-pre-update-1.2.3-20260907T150000Z';
   try {
-    put(dir, 'update-system.mjs', sourceWithManifest(['update-system.mjs', 'deep-shape/']));
+    putManifest(dir, ['update-system.mjs', 'deep-shape/']);
     put(dir, 'deep-shape/nested/deeper/backup.txt', 'backup deep child\n');
     g('add', '-A');
     g('commit', '-qm', 'backup deep shape state');
     g('branch', backup, g('rev-parse', 'HEAD'));
 
-    put(dir, 'update-system.mjs', sourceWithManifest(['update-system.mjs', 'deep-shape']));
+    putManifest(dir, ['update-system.mjs', 'deep-shape']);
     rmSync(join(dir, 'deep-shape'), { recursive: true, force: true });
     put(dir, 'deep-shape', 'target file\n');
     g('add', '-A');
@@ -954,12 +1067,29 @@ function readMaybe(path) {
       'the bulk fixture is longer than the Windows command-line limit',
       `bulk fixture is only ${argvChars} characters`,
     );
-    const result = runRollback(dir, 180_000);
+    const trace = join(dir, '.git', 'rollback-trace.json');
+    const result = runRollback(dir, 180_000, { GIT_TRACE2_EVENT: trace });
     const output = outputOf(result);
     check(
       result.status === 0 && !result.error,
       'rollback succeeds with more restored files than one command line can name',
       `bulk rollback failed (status ${result.status}): ${output.slice(-600)}`,
+    );
+    const checkouts = readFileSync(trace, 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.event === 'start' && event.argv.includes('checkout')
+        && event.argv.includes(fixture.backup))
+      .map((event) => event.argv.slice(1));
+    check(
+      checkouts.length > 0 && checkouts.length <= 10,
+      'bulk rollback restores files in bounded checkout batches',
+      `bulk rollback used ${checkouts.length} checkout commands`,
+    );
+    check(
+      checkouts.every((args) => args[0] === '--literal-pathspecs'
+        && args[3] === '--' && args.join(' ').length <= 8000),
+      'each rollback checkout keeps literal file paths within the argv budget',
+      'a rollback checkout lost literal paths, the option terminator, or the argv bound',
     );
     check(
       /rollback system files/.test(g('log', '-1', '--format=%s')),
@@ -976,6 +1106,59 @@ function readMaybe(path) {
         && readMaybe(join(dir, bulkFile(BULK - 1))) === `backup ${BULK - 1}\n`,
       'the bulk files carry their backup bytes after rollback',
       'bulk files were not restored from the backup',
+    );
+    check(
+      readMaybe(join(dir, 'cv.md')) === 'user cv current\n'
+        && readMaybe(join(dir, 'writing-samples/private.md')) === 'user sibling current\n',
+      'bulk rollback leaves protected user files byte-identical',
+      'bulk rollback changed a protected user file',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// A post-checkout hook fails after git has written the index and worktree.
+{
+  const { dir, g, backup, backupCommit, targetCommit } = seedRollbackRepo('co-rollback-checkout-fails-', {
+    paired: true,
+    fetchTarget: false,
+  });
+  try {
+    put(dir, 'update-system.mjs', `${updaterSource}\n// fixture local edit\n`);
+    g('update-ref', 'refs/career-ops/staged-update', targetCommit);
+    g('update-ref', 'refs/career-ops/overlay-base', targetCommit);
+    const hooks = join(dir, '.git', 'failing-checkout-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\necho "post-checkout failure after writes" >&2\nexit 1\n', { mode: 0o755 });
+    g('config', 'core.hooksPath', hooks);
+
+    // --force: the local edit is the write this case needs to observe.
+    const result = runRollback(dir, 30_000, {}, ['--force']);
+    const output = outputOf(result);
+    check(
+      result.status !== 0 && /post-checkout failure after writes/.test(output)
+        && !/Rollback complete/.test(output),
+      'a checkout failure after writes aborts rollback without reporting success',
+      `unexpected checkout failure result: ${result.status} ${output}`,
+    );
+    check(
+      readMaybe(join(dir, 'update-system.mjs')) === updaterSource,
+      'the failing checkout can already have restored worktree bytes',
+      'the checkout failure did not exercise a write before the error',
+    );
+    check(
+      g('rev-parse', 'HEAD') === targetCommit && g('rev-parse', backup) === backupCommit
+        && g('rev-parse', targetRefForBackup(backup)) === targetCommit,
+      'a failed checkout leaves HEAD, the backup, and the paired target unchanged',
+      'a failed checkout advanced HEAD or changed a rollback ref',
+    );
+    check(
+      existsSync(join(dir, 'target-only.mjs'))
+        && g('rev-parse', 'refs/career-ops/staged-update') === targetCommit
+        && g('rev-parse', 'refs/career-ops/overlay-base') === targetCommit,
+      'a failed checkout skips target-only removal and update-state clearing',
+      'rollback continued downstream after its checkout failed',
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1059,8 +1242,8 @@ function readMaybe(path) {
     const result = runRollback(dir);
     const output = outputOf(result);
     check(
-      result.status !== 0,
-      'rollback exits non-zero when its commit fails',
+      refused(result, { stderr: 'the rollback commit failed' }),
+      'rollback exits 1 when its commit fails',
       `rollback reported success although the commit failed: ${output.slice(-400)}`,
     );
     check(
@@ -1112,6 +1295,122 @@ function readMaybe(path) {
         `commit: ${g('show', '--name-only', '--format=', 'HEAD')}; staged: ${g('diff', '--cached', '--name-only')}`,
       );
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ── 19. Real CLI: a backup from before #5554 rolls back from the module layout ──
+//    The first update to the module layout leaves a backup whose manifest is
+//    in its update-system.mjs and a target whose manifest is in
+//    lib/update-manifest.mjs. Each must be read from its own file: the backup
+//    from update-system.mjs (no "backup manifest is unavailable" fallback),
+//    the target from the module, which lists itself, so the module is a
+//    target-only file and goes away with the rest of the update.
+{
+  const fixture = seedRollbackRepo('co-rollback-legacy-backup-', {
+    paired: true,
+    fetchTarget: false,
+    backupLayout: 'legacy',
+  });
+  const { dir, g, backupCommit } = fixture;
+  try {
+    let backupHasModule = true;
+    try {
+      g('cat-file', '-e', `${backupCommit}:${MANIFEST_MODULE}`);
+    } catch {
+      backupHasModule = false;
+    }
+    check(
+      !backupHasModule && existsSync(join(dir, ...MANIFEST_MODULE.split('/'))),
+      'legacy-backup fixture: the backup has no manifest module and the target does',
+      'legacy-backup fixture did not arrange the two layouts',
+    );
+
+    const result = runRollback(dir);
+    const output = outputOf(result);
+    check(
+      result.status === 0 && !result.error,
+      'rollback from the module layout to a pre-#5554 backup succeeds',
+      `legacy-backup rollback failed (status ${result.status}): ${output}`,
+    );
+    check(
+      !output.includes('backup manifest is unavailable') && !output.includes('paired target is missing or unavailable'),
+      "both manifests were read: the backup's from update-system.mjs, the target's from the module",
+      `rollback fell back on a manifest: ${JSON.stringify(output)}`,
+    );
+    check(
+      readMaybe(join(dir, 'system/root.txt')) === 'backup root\n'
+        && readMaybe(join(dir, 'system/nested/keep.txt')) === 'backup nested\n'
+        && readMaybe(join(dir, 'update-system.mjs')) === g('show', `${backupCommit}:update-system.mjs`) + '\n',
+      "rollback restores the backup's system files, its legacy updater included",
+      'rollback did not restore the legacy backup state',
+    );
+    check(
+      !existsSync(join(dir, ...MANIFEST_MODULE.split('/')))
+        && !existsSync(join(dir, 'target-only.mjs'))
+        && !existsSync(join(dir, 'system/nested/target-only.txt')),
+      `rollback removes ${MANIFEST_MODULE} and the other target-only files`,
+      `rollback left a target-only file behind: module=${existsSync(join(dir, ...MANIFEST_MODULE.split('/')))}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ── 20. Real CLI: without the local manifest, rollback refuses ──
+//    The current manifest is part of the restore set. Running without it would
+//    restore only what the backup's manifest names, so rollback stops before
+//    touching anything and says how to put the file back.
+{
+  const fixture = seedRollbackRepo('co-rollback-no-local-manifest-', {
+    paired: true,
+    fetchTarget: false,
+  });
+  const { dir } = fixture;
+  try {
+    rmSync(join(dir, ...MANIFEST_MODULE.split('/')), { force: true });
+    const result = runRollback(dir);
+    const output = outputOf(result);
+    check(
+      result.status !== 0 && output.includes(`git checkout HEAD -- ${MANIFEST_MODULE}`),
+      'rollback without lib/update-manifest.mjs fails closed and names the restore command',
+      `rollback without the local manifest: status ${result.status}, output ${JSON.stringify(output)}`,
+    );
+    check(
+      readMaybe(join(dir, 'system/root.txt')) === 'target root\n' && existsSync(join(dir, 'target-only.mjs')),
+      'nothing was rolled back',
+      'rollback changed files after refusing',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ── 20b. Real CLI: on a HEAD from before #5554 the hint restores the updater ──
+//    A failed first upgrade can leave the new updater on disk over a HEAD that
+//    has no lib/update-manifest.mjs. Checking that file out of HEAD would fail,
+//    so the hint names update-system.mjs, whose HEAD copy holds the full list.
+{
+  const fixture = seedRollbackRepo('co-rollback-pre-split-head-', {
+    paired: true,
+    fetchTarget: false,
+  });
+  const { dir, g } = fixture;
+  try {
+    putManifest(dir, ['update-system.mjs', 'system/root.txt'], 'legacy');
+    g('add', '-A');
+    g('commit', '-qm', 'pre-split HEAD');
+    put(dir, 'update-system.mjs', updaterSource);
+    const result = runRollback(dir);
+    const output = outputOf(result);
+    check(
+      result.status !== 0
+        && output.includes('git checkout HEAD -- update-system.mjs')
+        && !output.includes(`git checkout HEAD -- ${MANIFEST_MODULE}`),
+      'on a pre-split HEAD, rollback names the updater to restore, not the missing module',
+      `pre-split HEAD rollback hint: status ${result.status}, output ${JSON.stringify(output)}`,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

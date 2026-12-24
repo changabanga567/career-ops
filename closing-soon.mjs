@@ -11,16 +11,18 @@
  * go in a separate `overdue` group; rows where a closing marker was found but
  * no date could be read go in `unparsed`, so nothing is silently dropped.
  *
- * Zero LLM, read-only: nothing is ever written to the tracker or any other
- * file, and no tracker column or schema is involved (issue #5412).
+ * Zero LLM. The report only reads. It writes nothing, and no tracker
+ * column is added (issue #5412).
  *
- * Recognized dates, each introduced by `closes`, `closing date`, `closing`,
- * `deadline` or `apply by` (optionally followed by `:`, `on`, `by`, `is` and a
- * weekday name):
+ * Recognized dates, each introduced by `closes`, `close`, `closing date`,
+ * `closing`, `deadline`, `apply by`, `apply before`, `last date` (optionally
+ * `last date to apply`), `due by` or `open until` (optionally followed by `:`,
+ * `on`, `by`, `is` and a weekday name):
  *   - ISO              2026-10-22
  *   - Mon D, YYYY      Oct 22, 2026   (month names or 3-letter abbreviations)
  *   - Mon D            Oct 22         (this year, or next year when the date
- *                                      passed more than ROLLOVER_GRACE_DAYS ago)
+ *                                      passed more than ROLLOVER_GRACE_DAYS ago,
+ *                                      or last year when that one passed less)
  *   - MM/DD/YYYY       10/22/2026     (only when unambiguous: the second part
  *                                      is above 12, or both parts are equal)
  * Anything else after a marker (04/05/2026, 4 Nov 2026, "TBD") is reported as
@@ -32,10 +34,18 @@
  *      node closing-soon.mjs --status Evaluated,Applied
  *      node closing-soon.mjs --today 2026-10-17     (deterministic runs/tests)
  *      node closing-soon.mjs --tracker path/to/applications.md --jds path/to/jds
+ *      node closing-soon.mjs --clashes              (interview days with closings piling up)
+ *      node closing-soon.mjs --clashes --clash-min 3 --interviews path/to/active-interviews.md
+ *
+ * --clashes is opt-in: it reads data/active-interviews.md (leading YYYY-MM-DD of
+ * the Date/Time cell; rows in a terminal Status are skipped) and, for each
+ * interview date inside the window, counts the closing-soon rows that close on
+ * that day or the day before. At --clash-min (default 2) or more it adds a
+ * `clashes` group. Without the flag the output is unchanged.
  */
 
-import { readFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
+import { readFileSync, existsSync, statSync } from 'fs';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { loadYaml } from './lib/yaml-document.mjs';
 
@@ -46,17 +56,23 @@ import { localToday } from './lib/local-today.mjs';
 import { parseDate } from './lib/parse-date.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { getCareerOpsRoot, resolveTrackerPath } from './path-resolver.mjs';
+import { parseActiveInterviews, findColumn } from './process-quality.mjs';
+import { cutText } from './lib/cut-text.mjs';
 
 const CODE_ROOT = dirname(fileURLToPath(import.meta.url));
 const STATES_FILE = join(CODE_ROOT, 'templates/states.yml');
 
 export const DEFAULT_WITHIN_DAYS = 7;
 export const DEFAULT_STATUS = 'Evaluated';
+export const DEFAULT_CLASH_MIN = 2;
+
+/** Interview Status values that no longer hold a date (emoji prefixes tolerated). */
+const TERMINAL_INTERVIEW_RE = /\b(?:rejected|declined|ghosted|done)\b/i;
 
 /**
  * A `Mon D` date (no year) that already passed by more than this many days is
  * read as next year's occurrence ("closes Jan 5" typed in December). Inside the
- * grace it stays this year and shows up as overdue.
+ * grace it shows up as overdue, last year's included ("Dec 30" read on Jan 10).
  */
 export const ROLLOVER_GRACE_DAYS = 60;
 
@@ -76,16 +92,56 @@ const MONTH_RE = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|
 
 // `closing date` is listed before `closing` so the longer form wins at the same
 // position; `closed` is deliberately not a marker (it states a past fact, with
-// no date a reader could act on).
-const MARKER_RE = /\b(closes|closing\s+date|closing|deadline|apply\s+by)\b/gi;
+// no date a reader could act on). A plural subject puts the verb in the plural
+// ("applications close"), and the same deadline is also written "apply before",
+// "last date to apply", "due by" and "open until", so those read too. Like
+// `closing`, a bare `close` with no date after it is not a marker ("close the
+// loop").
+const MARKER_RE = /\b(closes|close|closing\s+date|closing|deadline|apply\s+before|apply\s+by|last\s+date(?:\s+to\s+apply|\s+for\s+(?:applications?|submissions?|entries|roles?|consideration))?|due\s+by|open\s+until)\b/gi;
+
+// `close` is also ordinary prose, so it states a deadline only when the text
+// makes it one: a subject that pluralises the verb ("applications close"), or
+// a date-shaped tail ("close 4 Nov 2026", "close TBD"). Quantity prose such as
+// "close 3 positions" is neither, and reading it as an unreadable deadline
+// would hide the date a capture states. The tail is matched from its start, so
+// a month word inside prose ("close the loop, we may follow up") is not a date.
+const CLOSE_SUBJECT_RE = /\b(?:applications?|postings?|listings?|entries|submissions?|roles?|jobs?)\s+$/i;
+const CLOSE_DATE_CLAIM_RE = new RegExp(`^\\s*(?:\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s*[\\/.-]\\s*\\d|\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_RE}\\b|${MONTH_RE}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\b|(?:TBD|DOE|ASAP)\\b)`, 'i');
+// `last date` is ordinary prose as well ("last date of contact"), so it states a
+// deadline only when a deadline continuation follows the marker: a date shape is
+// handled by readDate above, and these are the phrasings that carry a claim with
+// no date in it. The continuations MARKER_RE consumes ("to apply", "for
+// applications") are spent by the match, so the date after them is read from
+// what follows the phrase, not from a tail still starting with it (#8960). Without this, "last date of contact" added an unreadable marker
+// that then kept the capture's own deadline from being read, the same failure the
+// bare `close` rule avoids (CodeRabbit on #8960).
+// A number after a marker can be a quantity, not a date: "open until 3 roles are
+// filled", "due by 2 rounds of interviews", "close 3-4 positions", "close 2/3 of
+// the roles". Read as a date claim they become an unreadable entry, and an entry
+// keeps the capture's own deadline from being read, so a quantity is prose. This
+// is what excludes them, not a narrower date shape: "close 10/22" is a two-field
+// date claim and stays one (CodeRabbit on #8960).
+const QUANTITY_PROSE_RE = /^\s*\d+(?:[.,]\d+)?(?:\s*[/-]\s*\d+(?:[.,]\d+)?)?\s+(?:of\s+(?:the\s+)?)?(?:roles?|rounds?|positions?|openings?|people|candidates?|applicants?|interviews?|weeks?|days?|hours?|months?|years?|spots?|places?|headcount|steps?)\b/i;
+const LAST_DATE_CLAIM_RE = new RegExp(
+  '^\\s*\\(?\\s*(?:(?:to\\s+(?:apply|submit|register|enter|send))'
+  + '|(?:for\\s+(?:applications?|submissions?|entries|roles?|consideration))'
+  + `|(?:TBD|DOE|ASAP)\\b)`,
+  'i',
+);
+// A recognised continuation is part of the deadline phrase, not the date:
+// "last date to submit 2026-12-20", "last date (to apply): 2026-12-20". Stripped
+// before the date is read, so the date behind it is read (CodeRabbit on #8960).
+const CONTINUATION_RE = /^\s*\(?\s*(?:to\s+(?:apply|submit|register|enter|send)|for\s+(?:applications?|submissions?|entries|roles?|consideration))\s*\)?/i;
 const LEAD_IN_RE = new RegExp(
-  '^\\s*[:=\\-\u2013\u2014]?\\s*(?:(?:on|by|is|at)\\s+)?'
+  '^\\s*[:=\\-\u2013\u2014]?\\s*(?:(?:on|by|is|at)\\s+)*'
   + '(?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\\.?,?\\s+)?',
   'i',
 );
 const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?![\d-])/;
-const MON_D_Y_RE = new RegExp(`^(${MONTH_RE})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*,?\\s*(\\d{4})(?!\\d)`, 'i');
-const MON_D_RE = new RegExp(`^(${MONTH_RE})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?![\\d/])(?!\\s*,?\\s*\\d{3,})`, 'i');
+const MON_D_Y_RE = new RegExp(`^(${MONTH_RE})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*,?\\s*(\\d{4})(?![\\w/])`, 'i');
+const MON_D_RE = new RegExp(`^(${MONTH_RE})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?![\\w/])(?!\\s+\\d{3,})`, 'i');
+const COMMA_NUMBER_RE = /^\s*,\s*\d/;
+const COMMA_TIME_RE = /^\s*,\s*(?:(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*[ap]m|(?:[01]?\d|2[0-3]):[0-5]\d)\b/i;
 const NUMERIC_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?!\d)/;
 const DATEISH_RE = new RegExp(`^(?:\\d|${MONTH_RE}\\b)`, 'i');
 
@@ -130,12 +186,22 @@ function readDate(tail, today) {
 
   m = MON_D_RE.exec(tail);
   if (m) {
+    // A numeric suffix after the comma can be a time or an unsupported year.
+    const suffix = tail.slice(m[0].length);
+    if (COMMA_NUMBER_RE.test(suffix) && !COMMA_TIME_RE.test(suffix)) {
+      return { unparsed: 'unrecognized date format' };
+    }
     const month = MONTHS[m[1].toLowerCase()];
     const day = Number(m[2]);
     const year = today.getUTCFullYear();
     let date = makeDate(year, month, day);
     if (!date) return { unparsed: 'invalid calendar date' };
-    if (daysBetween(date, today) > ROLLOVER_GRACE_DAYS) {
+    // The grace runs across New Year too: "Dec 30" read on Jan 10 passed 11
+    // days ago and is overdue, not next December.
+    const lastYear = makeDate(year - 1, month, day);
+    if (lastYear && daysBetween(lastYear, today) <= ROLLOVER_GRACE_DAYS) {
+      date = lastYear;
+    } else if (daysBetween(date, today) > ROLLOVER_GRACE_DAYS) {
       date = makeDate(year + 1, month, day);
       if (!date) return { unparsed: 'invalid calendar date' };
     }
@@ -166,14 +232,25 @@ export function extractClosingDates(text, today, { strictMarkers = true } = {}) 
     const marker = match[1].toLowerCase().replace(/\s+/g, ' ');
     const after = source.slice(match.index + match[0].length, match.index + match[0].length + 60);
     const tail = after.replace(LEAD_IN_RE, '');
-    const read = readDate(tail, today);
+    // The date is read from behind a recognised continuation; the claim check
+    // still sees it, so an undated "last date to submit" stays a claim.
+    const read = readDate(after.replace(CONTINUATION_RE, '').replace(LEAD_IN_RE, ''), today);
+    // A bare `close` that names no subject and no date shape is prose.
+    const proseClose = marker === 'close'
+      && !CLOSE_SUBJECT_RE.test(source.slice(0, match.index))
+      && !CLOSE_DATE_CLAIM_RE.test(tail);
+    // Only a tail that is not a date at all can be prose: a date the reader
+    // could not parse is a claim that belongs in the report. A marker that
+    // consumed its own continuation ("last date to apply") is a claim by itself.
+    const proseLastDate = !read && marker === 'last date' && !LAST_DATE_CLAIM_RE.test(tail);
+    const prose = proseClose || proseLastDate || QUANTITY_PROSE_RE.test(tail);
 
     if (read && read.date) {
       dates.push({ date: isoDay(read.date), form: read.form, marker });
     } else if (read && read.unparsed) {
-      unparsed.push({ marker, text: `${match[0]}${after}`.slice(0, 48).trim(), reason: read.unparsed });
-    } else if (strictMarkers && marker !== 'closing') {
-      unparsed.push({ marker, text: `${match[0]}${after}`.slice(0, 48).trim(), reason: 'no date after marker' });
+      if (!prose) unparsed.push({ marker, text: cutText(`${match[0]}${after}`, 48).trim(), reason: read.unparsed });
+    } else if (strictMarkers && marker !== 'closing' && !prose) {
+      unparsed.push({ marker, text: cutText(`${match[0]}${after}`, 48).trim(), reason: 'no date after marker' });
     }
   }
   return { dates, unparsed };
@@ -234,9 +311,12 @@ function tagEnd(html, start) {
 /**
  * Flatten HTML to plain text for date matching only (never rendered): comments
  * and script/style blocks are dropped, tags (including quoted attribute values)
- * become spaces, and the few entities that matter are decoded. A single linear
- * pass, so hostile markup cannot trigger regex backtracking; best-effort, not
- * an HTML parser.
+ * become spaces, and the few entities that matter are decoded. No regex runs
+ * over the input, so hostile markup cannot trigger backtracking. Each closer is
+ * searched for once, and an unterminated '<' costs nothing when no '>' follows
+ * within MAX_TAG_CHARS. Only a '<' with a quoted '>' in its window scans that
+ * window, so the worst case is MAX_TAG_CHARS per '<'. Best-effort, not an HTML
+ * parser.
  */
 export function htmlToText(html) {
   const lower = html.toLowerCase();
@@ -259,6 +339,7 @@ export function htmlToText(html) {
     return at;
   };
   let out = '';
+  let gt = html.indexOf('>'); // nothing between the last scanned '<' and gt is a '>'
   let i = 0;
   while (i < html.length) {
     const lt = html.indexOf('<', i);
@@ -276,7 +357,13 @@ export function htmlToText(html) {
         const gt = close === -1 ? -1 : lower.indexOf('>', close);
         if (gt !== -1) end = gt + 1;
       }
-      if (end === -1 && /[a-z!/]/i.test(html[lt + 1] ?? '')) end = tagEnd(html, lt);
+      if (end === -1 && /[a-z!/]/i.test(html[lt + 1] ?? '')) {
+        // A tag cannot close without a '>' inside its window, so skip the scan
+        // when the next '>' is beyond it. gt only moves forward, which keeps a
+        // run of unterminated '<' from rescanning the same stretch.
+        if (gt !== -1 && gt <= lt) gt = html.indexOf('>', lt + 1);
+        if (gt !== -1 && gt < lt + MAX_TAG_CHARS) end = tagEnd(html, lt);
+      }
     }
     if (end === -1) { out += '<'; i = lt + 1; } else { out += ' '; i = end; }
   }
@@ -374,13 +461,52 @@ export function computeClosingSoon(trackerMd, { today, within = DEFAULT_WITHIN_D
   return { closingSoon, overdue, unparsed, rowsChecked };
 }
 
+/**
+ * Interview days that closing dates pile up on.
+ *
+ * @param {object[]} closingSoon - `closingSoon` rows from computeClosingSoon.
+ * @param {string} interviewsMd - data/active-interviews.md content.
+ * @param {object} opts
+ * @param {Date} opts.today - UTC-midnight Date.
+ * @param {number} [opts.within] - Same window as the closing-soon report.
+ * @param {number} [opts.clashMin] - Closing rows needed to call it a clash.
+ * @returns {{date: string, interview: {company: string, role: string, time: string}, closing: object[]}[]}
+ *   Soonest interview first. Interviews in a terminal Status, or whose Date/Time
+ *   cell has no readable leading YYYY-MM-DD, are skipped.
+ */
+export function computeClashes(closingSoon, interviewsMd, { today, within = DEFAULT_WITHIN_DAYS, clashMin = DEFAULT_CLASH_MIN }) {
+  const clashes = [];
+  const rows = parseActiveInterviews(String(interviewsMd ?? '').replace(/\r\n/g, '\n'));
+  for (const row of rows) {
+    if (TERMINAL_INTERVIEW_RE.test(findColumn(row, 'status'))) continue;
+    const time = findColumn(row, 'date/time').trim();
+    const lead = /^(\d{4}-\d{2}-\d{2})(?!\d)/.exec(time);
+    const when = lead ? parseDate(lead[1]) : null;
+    if (!when) continue;
+    const daysAway = daysBetween(today, when);
+    if (daysAway < 0 || daysAway > within) continue;
+    const day = isoDay(when);
+    const eve = isoDay(new Date(when.getTime() - MS_PER_DAY));
+    const closing = closingSoon.filter(r => r.closes === day || r.closes === eve);
+    if (closing.length < clashMin) continue;
+    clashes.push({
+      date: day,
+      interview: { company: findColumn(row, 'company').trim(), role: findColumn(row, 'role').trim(), time },
+      closing,
+    });
+  }
+  clashes.sort((a, b) => a.date.localeCompare(b.date));
+  return clashes;
+}
+
 // --- CLI ---
 
 const KNOWN_FLAGS = [
   '--within', '--status', '--today', '--tracker', '--jds',
+  '--clashes', '--clash-min', '--interviews',
   '--json', '--summary', '--help', '-h',
 ];
-const VALUE_FLAGS = ['--within', '--status', '--today', '--tracker', '--jds'];
+const VALUE_FLAGS = ['--within', '--status', '--today', '--tracker', '--jds', '--clash-min', '--interviews'];
 
 const USAGE = `Usage:
   node closing-soon.mjs                         # JSON report (default)
@@ -390,10 +516,13 @@ const USAGE = `Usage:
   node closing-soon.mjs --today <YYYY-MM-DD>    # evaluate as of a fixed date
   node closing-soon.mjs --tracker <path>        # a different applications.md
   node closing-soon.mjs --jds <dir>             # a different jds/ captures directory
+  node closing-soon.mjs --clashes               # also flag interview days with closings piling up
+  node closing-soon.mjs --clash-min <N>         # closings needed for a clash (default ${DEFAULT_CLASH_MIN}; needs --clashes)
+  node closing-soon.mjs --interviews <path>     # a different active-interviews.md (needs --clashes)
   node closing-soon.mjs --help                  # show this message
 
-Read-only: reads Notes (and jds/ captures when Notes have no closing marker)
-and never writes to the tracker or any other file.`;
+The report reads Notes (and jds/ captures when Notes have no closing marker)
+and writes nothing.`;
 
 function fail(message) {
   console.error(message);
@@ -401,7 +530,7 @@ function fail(message) {
 }
 
 function printSummary(report) {
-  const { metadata, closingSoon, overdue, unparsed } = report;
+  const { metadata, closingSoon, overdue, unparsed, clashes } = report;
   const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}\u2026` : String(s));
   const table = (rows, lastLabel, lastOf) => {
     console.log(`  ${'#'.padEnd(5)}${'Company'.padEnd(24)}${'Role'.padEnd(30)}${'Status'.padEnd(11)}${'Closes'.padEnd(12)}${lastLabel}`);
@@ -423,14 +552,36 @@ function printSummary(report) {
   for (const r of unparsed) {
     console.log(`  #${r.num} ${clip(r.company, 22)} \u2014 "${r.text}" (${r.reason}; ${r.source})`);
   }
+  if (clashes) {
+    console.log(`\nInterview-day clashes: ${clashes.length}`);
+    for (const c of clashes) {
+      const who = [c.interview.company, c.interview.role].filter(Boolean).join(' — ');
+      console.log(`  ${c.date} ${who} (${c.interview.time})`);
+      for (const r of c.closing) console.log(`    #${r.num} ${clip(r.company, 22)} — ${clip(r.role, 28)} (closes ${r.closes})`);
+      console.log(`  -> ${c.closing.length} posting(s) close on or the day before this interview: submit these before the interview.`);
+    }
+  }
   console.log(`\nRows checked: ${metadata.rowsChecked}\n`);
 }
 
 if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2);
+  // `--tracker ""` (a shell variable that expanded to nothing) passes
+  // requireOperand, which refuses only `--tracker=` and a swallowed flag. Read
+  // as absent, it checked the data root's tracker instead of the one asked for,
+  // and the same went for --jds and --interviews. Checked before validateFlags,
+  // which exits 0 on --help, so `--tracker "" --help` fails like `--tracker= --help`.
+  const emptyPath = ['--tracker', '--jds', '--interviews'].find((flag) => flagValue(args, flag)?.trim() === '');
+  if (emptyPath) {
+    console.error(`Error: ${emptyPath} requires a value`);
+    process.exit(1);
+  }
   validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true });
 
-  if (hasFlag(args, '--json') && hasFlag(args, '--summary')) fail('Choose one of --json or --summary.');
+
+  if (hasFlag(args, '--json') && hasFlag(args, '--summary')) {
+    fail('Choose one of --json or --summary.');
+  }
 
   const valueOf = (flag) => (hasFlag(args, flag) ? flagValue(args, flag) : null);
 
@@ -452,6 +603,19 @@ if (isMainModule(import.meta.url)) {
     within = Number(withinArg);
   }
 
+  const clashesOn = hasFlag(args, '--clashes');
+  if (!clashesOn && (hasFlag(args, '--clash-min') || hasFlag(args, '--interviews'))) {
+    fail('--clash-min and --interviews only apply together with --clashes.');
+  }
+  let clashMin = DEFAULT_CLASH_MIN;
+  const clashMinArg = valueOf('--clash-min');
+  if (clashMinArg !== null) {
+    if (!/^\d+$/.test(clashMinArg) || !Number.isSafeInteger(Number(clashMinArg)) || Number(clashMinArg) < 1) {
+      fail(`--clash-min expects a whole number of at least 1, received "${clashMinArg}".`);
+    }
+    clashMin = Number(clashMinArg);
+  }
+
   let statuses;
   try {
     statuses = resolveStatusFilter(valueOf('--status') ?? DEFAULT_STATUS);
@@ -459,15 +623,20 @@ if (isMainModule(import.meta.url)) {
     fail(err.message);
   }
 
+
   const dataRoot = getCareerOpsRoot();
   const trackerPath = valueOf('--tracker') || resolveTrackerPath(dataRoot);
   const jdsDir = valueOf('--jds') || join(dataRoot, 'jds');
 
   const warnings = [];
   let trackerMd = '';
-  if (existsSync(trackerPath)) {
+  try {
+    if (!statSync(trackerPath).isFile()) {
+      fail(`Cannot read tracker at ${trackerPath}: expected a file.`);
+    }
     trackerMd = readFileSync(trackerPath, 'utf-8');
-  } else {
+  } catch (err) {
+    if (err.code !== 'ENOENT') fail(`Cannot read tracker at ${trackerPath} (${err.code || err.message}).`);
     warnings.push(`No tracker found at ${trackerPath}; nothing to check.`);
   }
 
@@ -487,6 +656,27 @@ if (isMainModule(import.meta.url)) {
     unparsed: result.unparsed,
     warnings,
   };
+
+  if (clashesOn) {
+    const interviewsDefault = existsSync(join(dataRoot, 'data/active-interviews.md'))
+      ? join(dataRoot, 'data/active-interviews.md')
+      : join(dataRoot, 'active-interviews.md');
+    // A relative --interviews override is resolved from the data root, not the cwd;
+    // an absolute one is kept as given.
+    const interviewsOverride = valueOf('--interviews');
+    const interviewsPath = interviewsOverride ? resolve(dataRoot, interviewsOverride) : interviewsDefault;
+    let interviewsMd = '';
+    if (existsSync(interviewsPath)) {
+      try {
+        interviewsMd = readFileSync(interviewsPath, 'utf-8');
+      } catch (err) {
+        warnings.push(`Cannot read interviews file at ${interviewsPath} (${err.code || err.message}); no clashes to check.`);
+      }
+    } else {
+      warnings.push(`No interviews file found at ${interviewsPath}; no clashes to check.`);
+    }
+    report.clashes = computeClashes(result.closingSoon, interviewsMd, { today, within, clashMin });
+  }
 
   if (hasFlag(args, '--summary')) {
     printSummary(report);

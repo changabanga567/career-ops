@@ -4,7 +4,7 @@
  * report number came back. A saved report opens /pipeline/{n} even when the
  * verdict line did not parse to a score.
  *
- * @param {{ jobId: string, running: boolean, score: number | null, reportN?: number | null } | null | undefined} scored
+ * @param {{ jobId: string, running: boolean, score: number | null, reportN?: number | null, needsReview?: boolean } | null | undefined} scored
  * @returns {{ evaluated: boolean, href: string | null, showScore: boolean }}
  */
 export function inboxScoreTarget(scored) {
@@ -17,4 +17,22 @@ export function inboxScoreTarget(scored) {
     return { evaluated: true, href: `/jobs/${scored.jobId}`, showScore };
   }
   return { evaluated: true, href: `/pipeline/${scored.reportN}`, showScore };
+}
+
+/** A stopped run can still be skipped, but cannot spend tokens again via the shortlist. */
+export function canScoreInboxJob(scored) {
+  return !scored?.needsReview && !inboxScoreTarget(scored).evaluated;
+}
+
+/**
+ * The selected jobs a bulk skip may hide. An evaluated row has no Skip
+ * button, so a bulk skip leaves it in place too.
+ *
+ * @template {{ url: string }} J
+ * @param {J[]} jobs
+ * @param {Map<string, Parameters<typeof inboxScoreTarget>[0]>} scoreByUrl
+ * @returns {J[]}
+ */
+export function skippableJobs(jobs, scoreByUrl) {
+  return jobs.filter((job) => !inboxScoreTarget(scoreByUrl.get(job.url)).evaluated);
 }

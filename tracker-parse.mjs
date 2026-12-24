@@ -22,6 +22,22 @@ export const LEGACY_COLMAP = {
 };
 
 /**
+ * The content of a tracker created from nothing, the one skeleton every
+ * creator writes (doctor --init-templates, merge-tracker.mjs,
+ * import-tracker.mjs, and the web's application-kit route by copy). It carries
+ * the URL column so posting-URL dedup works from the first merge; a tracker
+ * created without it fell back to fuzzy company+role matching until someone
+ * ran `merge-tracker.mjs --backfill-urls`.
+ */
+export const NEW_TRACKER_CONTENT = [
+  '# Applications Tracker',
+  '',
+  '| # | Date | Company | Role | Score | Status | PDF | Report | Notes | URL |',
+  '|---|------|---------|------|-------|--------|-----|--------|-------|-----|',
+  '',
+].join('\n');
+
+/**
  * Header text (lowercased) → canonical field name. Includes ES aliases.
  * Loaded from tracker-aliases.json — the ONE shared alias table, which the web
  * read path (web/src/lib/tracker-table.mjs) also loads at runtime, so the two
@@ -65,6 +81,18 @@ export function looksLikeScoreCell(v) {
   return SCORE_CELL_RE.test(t) || t === 'N/A' || t === 'DUP' || t === '—' || t === '-';
 }
 
+function foldScoreText(s) {
+  // Fullwidth digits and a fullwidth dot or comma (a CJK keyboard, or a paste
+  // from Word) are the same number. Leaving them out made the regex skip to
+  // the ASCII "5" after the slash, and dedup then kept that row as a 5.
+  return String(s ?? '').replace(/[\uFF10-\uFF19\uFF0E\uFF0C]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code === 0xFF0E) return '.';
+    if (code === 0xFF0C) return ',';
+    return String.fromCharCode(code - 0xFEE0);
+  });
+}
+
 /**
  * Parse numeric score from a Score cell string.
  *
@@ -76,7 +104,7 @@ export function looksLikeScoreCell(v) {
  * @returns {number} Parsed score, or 0 when no numeric value is present.
  */
 export function parseScore(s) {
-  const m = String(s ?? '').replace(/\*\*/g, '').match(/(\d+(?:[.,]\d+)?)/);
+  const m = foldScoreText(s).replace(/\*\*/g, '').match(/(\d+(?:[.,]\d+)?)/);
   return m ? parseFloat(m[1].replace(',', '.')) : 0;
 }
 
@@ -381,7 +409,22 @@ export function trackerRowIdentity(row) {
 // `Ref R2857957`. The label is required so we don't grab an unrelated number
 // (a salary figure, a date fragment) — only text explicitly tagged as a
 // req/job/posting/reference id counts.
-export const REQ_NUMBER_RE = /\b(?:job\s*id|posting\s*id|requisition|req|jr|job|posting|ref(?:erence)?|r_)[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b/i;
+//
+// One id-parameter name may sit between the label and the id (`job id gh_jid
+// 1234567`, where `gh_jid` is the Greenhouse parameter the id came from). The id
+// must contain a digit, so without this skip the parameter name ended the match
+// and the row lost its req id. Only named id parameters are skipped, never any
+// snake_case word: `job posted_at 2026-10-01` must not read the date as an id,
+// since two rows with different dates would then block a legitimate merge.
+//
+// The label may also be spelled out with "ID", "Number" or "No." (`Req ID: 1311`,
+// `Requisition Number 1311`, `Req No. 1311`). Two limits keep other text as it was:
+// - "no" is also a word, so it counts only with a `.`, `:` or `#` after it, and
+//   nothing but whitespace may sit between it and the label. Otherwise
+//   `Posting: no H1B sponsorship` would read H1B as an id.
+// - An id that starts with a label of its own is left to that label:
+//   `Req ID: JR25919` reads 25919, the same as a bare `JR25919`.
+export const REQ_NUMBER_RE = /\b(?:job\s*id|posting\s*id|(?:requisition|req|job|posting|ref(?:erence)?)\s*(?:(?:id|number)(?=[\s:#])|no(?:\.|(?=\s*[:#])))(?![\s:#_-]*(?:req|jr|job|posting|ref|r_))|requisition|req|jr|job|posting|ref(?:erence)?|r_)(?:[\s:#-]+(?:gh_jid|(?:job|req|requisition|posting)_id)(?=[\s:#-]))?[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b/i;
 
 /**
  * Extract a req/job/posting number from a tracker Notes cell, if present.
@@ -508,8 +551,11 @@ function scanMarkdownLinks(value) {
         break;
       }
     }
-    if (labelEnd === -1 || value[labelEnd + 1] !== '(') {
-      cursor = labelStart + 1;
+    // Any opener inside this label reaches the same closing bracket.
+    // Once we exhaust the cell, there is no later complete label to try.
+    if (labelEnd === -1) break;
+    if (value[labelEnd + 1] !== '(') {
+      cursor = labelEnd + 1;
       continue;
     }
 
@@ -526,7 +572,9 @@ function scanMarkdownLinks(value) {
       }
     }
     if (linkEnd === -1) {
-      cursor = labelStart + 1;
+      // Retry from after the label so a valid link inside a malformed
+      // destination can still be found.
+      cursor = labelEnd + 1;
       continue;
     }
 
@@ -570,6 +618,24 @@ export function extractCellUrl(cellValue) {
     if (/^https?:\/\//i.test(target)) return target;
   }
   return value;
+}
+
+// URL cells that say "no URL" in words: the tracker's em-dash and hyphen
+// empty-cell markers and N/A.
+const URL_PLACEHOLDER_RE = /^(?:—|-|n\/a)$/i;
+
+/**
+ * Whether a URL cell names no posting: empty, or a placeholder. A reader that
+ * falls back to the row's report has to ask this rather than test the cell for
+ * truth: `—` is a truthy string, so it hides the report, and then nothing can
+ * tell the row from another with the same title.
+ *
+ * @param {string} [cell] - A URL cell, raw or through extractCellUrl().
+ * @returns {boolean}
+ */
+export function isUnsetUrlCell(cell) {
+  const value = String(cell ?? '').trim();
+  return value === '' || URL_PLACEHOLDER_RE.test(value);
 }
 
 function reportNumberFromTarget(rawTarget) {
@@ -790,11 +856,31 @@ export function normalizeTextKey(value, separator = '') {
  * `**URL:**` token. Punctuation first: `<https://…/job>,` must become the bare
  * URL, not `https://…/job>` (angle-first leaves the `>` when a comma follows).
  *
+ * A trailing `)` is stripped only while the token has more `)` than `(`. One
+ * that closes a `(` inside the URL is part of it: `…/eng-(remote)` must not
+ * become `…/eng-(remote`, which keys differently from the same posting's URL
+ * carried verbatim in a TSV and splits one posting into two tracker rows. The
+ * `)` of a wrapping `(see https://…/job)` has no partner and is still dropped.
+ *
  * @param {string} token
  * @returns {string}
  */
 export function unwrapReportUrlToken(token) {
-  return String(token).replace(/[),.;]+$/, '').replace(/^<|>$/g, '');
+  let url = String(token);
+  let depth = 0;
+  for (const ch of url) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  for (;;) {
+    const last = url.at(-1);
+    if (last === ',' || last === '.' || last === ';') url = url.slice(0, -1);
+    else if (last === ')' && depth < 0) {
+      url = url.slice(0, -1);
+      depth++;
+    } else break;
+  }
+  return url.replace(/^<|>$/g, '');
 }
 
 /**

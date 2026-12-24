@@ -57,11 +57,12 @@ import { execFileSync } from 'child_process';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { loadYaml } from './lib/yaml-document.mjs';
+import { flagValue, validateFlags } from './lib/cli-flags.mjs';
 
-import { resolveColumns, parseTrackerRow } from './tracker-parse.mjs';
+import { resolveColumns, parseTrackerRow, normalizeTextKey } from './tracker-parse.mjs';
 import { findColumn } from './process-quality.mjs';
 import { roleFuzzyMatch } from './role-matcher.mjs';
-import { normalizeCompanyName, companySimilarity } from './invite-match.mjs';
+import { normalizeCompanyName, companySimilarity, hasConflictingCjkLegalForm } from './invite-match.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { getCareerOpsRoot, resolveTrackerPath } from './path-resolver.mjs';
 import { loadCanonicalStates, resolveCanonicalStateId, foldStatusInput } from './tracker-utils.mjs';
@@ -77,14 +78,10 @@ const DEFAULT_INTERVIEWS_FILE = existsSync(join(DATA_ROOT, 'data/active-intervie
 const args = process.argv.slice(2);
 const summaryMode = args.includes('--summary');
 const selfTestMode = args.includes('--self-test');
-const appsFileIdx = args.indexOf('--apps-file');
-const APPS_FILE = appsFileIdx !== -1 && args[appsFileIdx + 1] !== undefined
-  ? args[appsFileIdx + 1]
-  : DEFAULT_APPS_FILE;
-const interviewsFileIdx = args.indexOf('--interviews-file');
-const INTERVIEWS_FILE = interviewsFileIdx !== -1 && args[interviewsFileIdx + 1] !== undefined
-  ? args[interviewsFileIdx + 1]
-  : DEFAULT_INTERVIEWS_FILE;
+// flagValue reads `--flag value` and `--flag=value`; indexOf() cannot see the
+// second spelling and quietly fell back to the default file.
+const APPS_FILE = flagValue(args, '--apps-file') || DEFAULT_APPS_FILE;
+const INTERVIEWS_FILE = flagValue(args, '--interviews-file') || DEFAULT_INTERVIEWS_FILE;
 
 // --- Canonical lifecycle (templates/states.yml) ---
 // Non-terminal states are strictly ordered; terminal states have no order
@@ -178,31 +175,28 @@ export function normalizeInterviewStatus(raw) {
 }
 
 /**
- * Compare two canonical statuses against the one-way lifecycle order.
+ * Compare two normalized statuses against the one-way lifecycle order.
  * Returns `{ comparable, cmp }`:
- *   - comparable=false when neither status is recognized as strictly later
- *     (two different terminal statuses, or an unrecognized status) — Tier 2.
  *   - comparable=true, cmp=0 when equal (no mismatch).
+ *   - comparable=false when statuses differ and at least one is unrecognized,
+ *     or when both are different terminal statuses (Tier 2).
  *   - comparable=true, cmp=1 when `a` is later-stage than `b`.
  *   - comparable=true, cmp=-1 when `b` is later-stage than `a`.
- * @param {string} a - Already-normalized canonical status.
- * @param {string} b - Already-normalized canonical status.
+ * @param {string} a - Already-normalized status.
+ * @param {string} b - Already-normalized status.
  */
 export function compareLifecycle(a, b) {
   if (a === b) return { comparable: true, cmp: 0 };
 
-  const aTerm = TERMINAL_STATUSES.has(a);
-  const bTerm = TERMINAL_STATUSES.has(b);
-
-  if (aTerm && bTerm) return { comparable: false, cmp: 0 }; // two different terminal outcomes — ambiguous
-  if (aTerm && !bTerm) return { comparable: true, cmp: 1 };
-  if (bTerm && !aTerm) return { comparable: true, cmp: -1 };
-
   const ai = LIFECYCLE_ORDER.indexOf(a);
   const bi = LIFECYCLE_ORDER.indexOf(b);
-  if (ai === -1 || bi === -1) return { comparable: false, cmp: 0 }; // unrecognized status — ambiguous
+  const aTerm = TERMINAL_STATUSES.has(a);
+  const bTerm = TERMINAL_STATUSES.has(b);
+  if ((!aTerm && ai === -1) || (!bTerm && bi === -1)) return { comparable: false, cmp: 0 };
 
-  if (ai === bi) return { comparable: true, cmp: 0 };
+  if (aTerm && bTerm) return { comparable: false, cmp: 0 }; // two different terminal outcomes — ambiguous
+  if (aTerm) return { comparable: true, cmp: 1 };
+  if (bTerm) return { comparable: true, cmp: -1 };
   return { comparable: true, cmp: ai > bi ? 1 : -1 };
 }
 
@@ -331,7 +325,10 @@ export function gitBlameTimestamp(filePath, lineNum, cwd = CAREER_OPS) {
  * to fuzzy Company+Role matching when absent: a candidate is a confident
  * fuzzy match only when company-name overlap clears FUZZY_COMPANY_THRESHOLD
  * AND role-matcher.mjs's roleFuzzyMatch agrees, and exactly one such
- * candidate exists. Any ambiguity — a duplicate tracker number, or more than
+ * candidate exists. When every candidate is the same employer, a single
+ * candidate whose role equals the interview role wins over near-miss titles
+ * ("Revenue Analytics Manager" over "Revenue Analytics Manager, Platform").
+ * Any other ambiguity — a duplicate tracker number, or more than
  * one fuzzy candidate regardless of whether their scores tie — is treated as
  * no match, not a guess (CodeRabbit review on PR #1505: silently taking
  * `.find()`'s first result, or only bailing on a score tie, can pair an
@@ -365,17 +362,24 @@ export function matchInterviewRow(interviewRow, trackerEntries) {
   const candidates = trackerEntries
     .map(entry => ({ entry, sim: companySimilarity(normCompany, normalizeCompanyName(entry.company)) }))
     .filter(({ sim }) => sim >= FUZZY_COMPANY_THRESHOLD)
+    // Identical stripped keys still name two entities when both sides carry
+    // explicit, different CJK legal forms (a KK and a GK): never pair across.
+    .filter(({ entry }) => !hasConflictingCjkLegalForm(company, entry.company))
     .filter(({ entry }) => roleFuzzyMatch(role, entry.role))
     .sort((a, b) => b.sim - a.sim);
 
   if (candidates.length === 0) {
     return { entry: null, method: 'unmatched', confidence: 0, note: 'No tracker reference in Notes and no confident Company+Role fuzzy match' };
   }
-  if (candidates.length > 1) {
+  const roleKey = normalizeTextKey(role);
+  const exact = candidates.filter(({ entry }) => normalizeTextKey(entry.role) === roleKey);
+  const sameEmployer = candidates.every(({ entry }) => normalizeCompanyName(entry.company) === normCompany);
+  const match = candidates.length === 1 ? candidates[0] : (sameEmployer && exact.length === 1 ? exact[0] : null);
+  if (!match) {
     return { entry: null, method: 'unmatched', confidence: candidates[0].sim, note: `Ambiguous fuzzy match — ${candidates.length} tracker rows scored for "${company}"` };
   }
 
-  return { entry: candidates[0].entry, method: 'fuzzy', confidence: Math.round(candidates[0].sim * 1000) / 1000 };
+  return { entry: match.entry, method: 'fuzzy', confidence: Math.round(match.sim * 1000) / 1000 };
 }
 
 // --- Sync report ---
@@ -604,6 +608,22 @@ function runSelfTest() {
   );
   check(nonAsciiResult.entry !== null && nonAsciiResult.entry.num === 401, 'non-ASCII company name matches via matchInterviewRow instead of falling to unmatched (regression for the hand-copied Latin-only normalizer)');
 
+  // KK vs GK: one stripped key, two legal entities — the fuzzy path must not
+  // pair an interview row with the other entity's tracker entry.
+  const cjkEntries = [
+    { num: 402, company: '合同会社アカネ', role: 'Product Manager', status: 'Applied', lineNum: 1 },
+  ];
+  const cjkConflict = matchInterviewRow(
+    { Company: '株式会社アカネ', Role: 'Product Manager', Notes: '' },
+    cjkEntries
+  );
+  check(cjkConflict.entry === null && cjkConflict.method === 'unmatched', 'a KK interview row is not paired with a GK tracker entry on the same stripped key');
+  const cjkSame = matchInterviewRow(
+    { Company: '合同会社アカネ', Role: 'Product Manager', Notes: '' },
+    cjkEntries
+  );
+  check(cjkSame.entry !== null && cjkSame.entry.num === 402, 'the same CJK legal form still matches');
+
   // --- extractTrackerRef ---
   check(extractTrackerRef('Confirmed for Tuesday. #42 in tracker.') === 42, 'extracts "#N in tracker" reference');
   check(extractTrackerRef('No reference here') === null, 'returns null when no reference present');
@@ -751,25 +771,46 @@ function runSelfTest() {
 // Derived from the flags this file actually accepts, so `--help` cannot
 // describe an option that does not exist.
 const USAGE = `Usage:
-  node tracker-sync-check.mjs [--summary] [--porcelain] [--apps-file <path>] [--interviews-file <path>] [--self-test]
+  node tracker-sync-check.mjs [--summary] [--apps-file <path>] [--interviews-file <path>] [--self-test]
 
   --summary                 human-readable table instead of JSON
-  --porcelain               machine-readable lines
   --apps-file <path>        override the tracker path
   --interviews-file <path>  override the active-interviews path
   --self-test               run the built-in checks
   --help, -h   print this and exit`;
 
 if (isMainModule(import.meta.url)) {
-  // BEFORE any work. Unhandled, `--help` fell through to the analysis: this
-  // script printed a full report for it, which is not what the flag asks for
-  // and hides that it was never recognised.
-  if (process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
-    console.log(USAGE);
-    process.exit(0);
-  }
+  // BEFORE any work. An unknown flag (`--sumary`) used to be ignored and a
+  // `--help` fell through to the analysis; validateFlags rejects the first and
+  // answers the second. requireOperand: `--apps-file` with nothing after it
+  // must not silently fall back to the default tracker.
+  validateFlags(
+    process.argv.slice(2),
+    ['--summary', '--self-test', '--apps-file', '--interviews-file', '--help', '-h'],
+    USAGE,
+    { valueFlags: ['--apps-file', '--interviews-file'], requireOperand: true },
+  );
   if (selfTestMode) {
     runSelfTest();
+  }
+
+  // An explicit --apps-file or --interviews-file names the files to compare, so
+  // one that does not exist is an error. Read as empty, it reported "no
+  // mismatches" at exit 0 for a file that was never read. An empty value (a
+  // shell variable that expanded to nothing) is refused too, rather than read
+  // as the flag being absent. Only the defaults may be absent. Same rule as
+  // rejection-latency (#7840) and process-quality (#7781).
+  for (const flag of ['--apps-file', '--interviews-file']) {
+    const value = flagValue(process.argv.slice(2), flag);
+    if (value === undefined) continue;
+    if (value === '') {
+      console.error(`tracker-sync-check: ${flag} requires a path`);
+      process.exit(1);
+    }
+    if (!existsSync(value)) {
+      console.error(`tracker-sync-check: ${flag} not found: ${value}`);
+      process.exit(1);
+    }
   }
 
   const result = checkTrackerSync({ appsFile: APPS_FILE, interviewsFile: INTERVIEWS_FILE });

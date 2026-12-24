@@ -16,27 +16,69 @@ export function applySavedStatus(rows, saved) {
   return rows.map((row) => applicationKey(row) === saved.key ? { ...row, status: saved.status } : row);
 }
 
+/** A row changed between the render and the save, so the selection named an
+ * application the user never saw. Reloading IS the retry, so say that rather
+ * than "please try again"; `staleRow` lets a caller refresh the row as well.
+ */
+export const STALE_ROW_MESSAGE = "This row changed in another session. Reload and choose again.";
+const STALE_ROW_CODES = new Set(["status-changed", "row-changed"]);
+
+/** @param {unknown} error @returns {boolean} */
+export function isStaleRowError(error) {
+  return error instanceof Error && /** @type {{staleRow?: boolean}} */ (error).staleRow === true;
+}
+
 /** The existing status endpoint is the only writer. A 200 alone is not a save.
- * @param {string} n
+ * `current` is the status on screen and is sent as the expectation, so a row
+ * another session moved on is refused instead of written (#5034).
+ * @param {string | {n: string, report: string}} target Tracker number, optionally guarded by the displayed Report cell.
  * @param {string} current
  * @param {string} next
  * @param {typeof fetch} [request]
- * @returns {Promise<string | null>}
+ * @returns {Promise<{status: string, followupSeeded?: {seeded?: boolean, nextDate?: string | null, reason?: string}} | null>}
+ *   What the route sent, so its additive fields reach the caller.
  */
-export async function saveStatus(n, current, next, request = fetch) {
+export async function saveStatus(target, current, next, request = fetch) {
   if (next === current) return null;
+  const selector = typeof target === "object" && target !== null ? { n: target.n, expectReport: target.report } : { n: target };
   const response = await request("/api/status", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ n, status: next }),
+    body: JSON.stringify({ ...selector, status: next, ...(current ? { expectStatus: current } : {}) }),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok) {
+    if (STALE_ROW_CODES.has(result?.code)) {
+      const stale = new Error(STALE_ROW_MESSAGE);
+      stale.staleRow = true;
+      throw stale;
+    }
     throw new Error(typeof result?.error === "string" ? result.error : "Could not save status. Please try again.");
   }
   // Inputs come from the canonical dropdown; the endpoint echoes that label.
   if (result?.ok !== true || result.status !== next) {
     throw new Error("Could not confirm the saved status. Refresh before trying again.");
+  }
+  return result;
+}
+
+/** Take back the row's last logged status change. Resolves to the restored status.
+ * @param {string} n
+ * @param {typeof fetch} [request]
+ * @returns {Promise<string>}
+ */
+export async function undoStatus(n, request = fetch) {
+  const response = await request("/api/status", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ n, undo: true }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(typeof result?.error === "string" ? result.error : "Could not undo. Please try again.");
+  }
+  if (result?.ok !== true || typeof result.status !== "string") {
+    throw new Error("Could not confirm the undo. Refresh before trying again.");
   }
   return result.status;
 }

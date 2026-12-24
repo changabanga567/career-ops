@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { classifyStoryBank } from '../story-provenance-check.mjs';
 import { analyze, verifyClaim } from '../negotiation-roi.mjs';
 import { formatAts, parseStories } from '../match-star.mjs';
+import { describeSpawn } from './helpers/describe-spawn.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -179,11 +180,20 @@ test('npm run star reads the marker from the story bank on disk', () => {
     const run = spawnSync(process.execPath, [join(ROOT, 'match-star.mjs'), 'Tell me about an automation you built'], {
       cwd: dir, encoding: 'utf-8', env: { ...process.env, CAREER_OPS_ROOT: dir },
     });
-    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.status, 0, describeSpawn(run));
     assert.match(run.stdout, /Weekly reporting/);
     assert.doesNotMatch(run.stdout, /8 hours to 2 hours/);
     assert.match(run.stdout, /\[unconfirmed figure\]/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('story-provenance-check rejects --cv or --story-bank without a path', () => {
+  const script = join(dirname(dirname(fileURLToPath(import.meta.url))), 'story-provenance-check.mjs');
+  for (const args of [['--cv'], ['--cv='], ['--cv', '--summary'], ['--story-bank'], ['--story-bank='], ['--story-bank', '--cv', 'cv.md'], ['--cv', ''], ['--story-bank', ''], ['--cv', '', '--help'], ['--cv', 'cv.md', '--cv', '']]) {
+    const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 15_000 });
+    assert.equal(r.status, 1, describeSpawn(r));
+    assert.match(r.stderr, /requires a value/);
   }
 });

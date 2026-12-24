@@ -73,10 +73,38 @@ const (
 	minReadableBarW = 8
 )
 
-// Resize updates dimensions.
+// Resize updates dimensions and clamps scrollOffset to the resized viewport.
 func (m *StatsModel) Resize(width, height int) {
 	m.width = width
 	m.height = height
+	m.clampScroll()
+}
+
+func (m StatsModel) availHeight() int {
+	avail := m.height - 4 // header + help + padding
+	if avail < 3 {
+		return 3
+	}
+	return avail
+}
+
+func (m StatsModel) maxScrollOffset(body string) int {
+	contentLines := strings.Count(body, "\n") + 1
+	maxOffset := contentLines - m.availHeight()
+	if maxOffset < 0 {
+		return 0
+	}
+	return maxOffset
+}
+
+func (m *StatsModel) clampScroll() {
+	if m.scrollOffset < 0 {
+		m.scrollOffset = 0
+		return
+	}
+	if maxOffset := m.maxScrollOffset(m.renderBody()); m.scrollOffset > maxOffset {
+		m.scrollOffset = maxOffset
+	}
 }
 
 // contentWidth returns the number of columns a single panel may occupy. Above
@@ -141,21 +169,15 @@ func (m StatsModel) Update(msg tea.Msg) (StatsModel, tea.Cmd) {
 			m.scrollOffset += m.height / 2
 		case "pgup", "ctrl+u":
 			m.scrollOffset = max(0, m.scrollOffset-m.height/2)
+		case "g", "home":
+			m.scrollOffset = 0
+		case "G", "end":
+			m.scrollOffset = m.maxScrollOffset(m.renderBody())
 		} // end inner key switch
-		// Clamp against the full untruncated body height so panels beyond
-		// the first screen-full remain reachable regardless of terminal size.
-		// Using m.View() would measure the already-truncated render and
-		// produce a maxOffset of ~2, making content below the fold unreachable.
-		contentLines := strings.Count(m.renderBody(), "\n") + 1
-		maxOffset := contentLines - (m.height - 4)
-		if maxOffset < 0 {
-			maxOffset = 0
-		}
-		if m.scrollOffset > maxOffset {
-			m.scrollOffset = maxOffset
-		}
+		m.clampScroll()
 	case tea.WindowSizeMsg:
 		m.width, m.height = keyEvent.Width, keyEvent.Height
+		m.clampScroll()
 	} // end outer msg switch
 	return m, nil
 }
@@ -169,14 +191,8 @@ func (m StatsModel) renderBody() string {
 	archetypes := m.renderArchetypeChart()
 	// showQualityBadge=true for the Fit Quality pie (score metric belongs there),
 	// false for Seniority Mix (the badge would be semantically meaningless).
-	pieChart := m.renderPieChart(i18n.Current.FitQualityDistribution, i18n.Current.QualityBreakdown, m.metrics.ScoreTiers, []lipgloss.Color{
-		m.theme.Green,  // Elite (>=4.5)
-		m.theme.Sky,    // Strong (4.0-4.4)
-		m.theme.Yellow, // Viable (3.5-3.9)
-		m.theme.Peach,  // Moderate (3.0-3.4)
-		m.theme.Red,    // Below Bar (<3.0)
-		m.theme.Mauve,
-	}, true)
+	pieChart := m.renderPieChart(i18n.Current.FitQualityDistribution, i18n.Current.QualityBreakdown, m.metrics.ScoreTiers,
+		scoreTierColors(m.theme, m.metrics.ScoreTiers), true)
 	seniorityPieChart := m.renderPieChart(i18n.Current.SeniorityMix, i18n.Current.SeniorityMix, m.metrics.SeniorityMix, []lipgloss.Color{
 		m.theme.Mauve,
 		m.theme.Peach,
@@ -253,20 +269,20 @@ func (m StatsModel) View() string {
 	body := m.renderBody()
 
 	bodyLines := strings.Split(body, "\n")
+	availHeight := m.availHeight()
+	maxOffset := len(bodyLines) - availHeight
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
 	offset := m.scrollOffset
-	if offset >= len(bodyLines) {
-		offset = len(bodyLines) - 1
+	if offset > maxOffset {
+		offset = maxOffset
 	}
 	if offset < 0 {
 		offset = 0
 	}
 	if offset > 0 {
 		bodyLines = bodyLines[offset:]
-	}
-
-	availHeight := m.height - 4 // header + help + padding
-	if availHeight < 3 {
-		availHeight = 3
 	}
 	if len(bodyLines) > availHeight {
 		bodyLines = bodyLines[:availHeight]
@@ -282,20 +298,12 @@ func (m StatsModel) renderHeader() string {
 		Bold(true).
 		Foreground(m.theme.Text).
 		Background(m.theme.Surface).
-		Width(m.width).
 		Padding(0, 2)
 
 	title := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Mauve).Render("📊 " + i18n.Current.StatsTitle)
-
 	right := lipgloss.NewStyle().Foreground(m.theme.Subtext)
 	info := right.Render(fmt.Sprintf(i18n.Current.StatsSummary, m.evaluated, len(m.metrics.Archetypes)))
-
-	gap := m.width - lipgloss.Width(title) - lipgloss.Width(info) - 4
-	if gap < 1 {
-		gap = 1
-	}
-
-	return style.Render(title + strings.Repeat(" ", gap) + info)
+	return oneLine(m.width, style, fitTitleBar(m.width, title, info))
 }
 
 func (m StatsModel) renderInsights() string {
@@ -326,6 +334,30 @@ func (m StatsModel) renderInsights() string {
 	}
 
 	return padStyle.Render(boxStyle.Render(strings.Join(bulletLines, "\n")))
+}
+
+// scoreTierColors returns one colour per tier in tiers, chosen by the tier's
+// label. The palette was positional, but ScoreTiers omits empty tiers, so with
+// only Viable and Below Bar present the Viable wedge took Elite's green and
+// Below Bar took Strong's blue; the yellow and red that say "weak fit" never
+// appeared. An unknown label gets the neutral Mauve.
+func scoreTierColors(t theme.Theme, tiers []model.LabelCountStat) []lipgloss.Color {
+	palette := []lipgloss.Color{t.Green, t.Sky, t.Yellow, t.Peach, t.Red} // in data.ScoreTierLabels order
+	byLabel := make(map[string]lipgloss.Color, len(data.ScoreTierLabels))
+	for i, label := range data.ScoreTierLabels {
+		if i < len(palette) {
+			byLabel[label] = palette[i]
+		}
+	}
+	colors := make([]lipgloss.Color, len(tiers))
+	for i, tier := range tiers {
+		if c, ok := byLabel[tier.Label]; ok {
+			colors[i] = c
+		} else {
+			colors[i] = t.Mauve
+		}
+	}
+	return colors
 }
 
 // renderPieChart draws a high-definition radial terminal pie chart with aspect ratio correction and legend.
@@ -658,25 +690,23 @@ func (m StatsModel) renderHelp() string {
 	style := lipgloss.NewStyle().
 		Foreground(m.theme.Subtext).
 		Background(m.theme.Surface).
-		Width(m.width).
 		Padding(0, 1)
 
 	keyStyle := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Text)
 	descStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext)
-
-	brand := lipgloss.NewStyle().Foreground(m.theme.Overlay).Render("career-ops by santifer.io")
-
-	keys := keyStyle.Render("↑↓") + descStyle.Render(i18n.Current.HelpScroll) +
-		keyStyle.Render("PgUp/Dn") + descStyle.Render(i18n.Current.HelpPage) +
-		keyStyle.Render("t") + descStyle.Render(i18n.Current.HelpLanguage) +
-		keyStyle.Render("Esc") + descStyle.Render(i18n.Current.HelpBack)
-
-	gap := m.width - lipgloss.Width(keys) - lipgloss.Width(brand) - 2
-	if gap < 1 {
-		gap = 1
+	brandPlain := "career-ops by santifer.io"
+	brand := lipgloss.NewStyle().Foreground(m.theme.Overlay).Render(brandPlain)
+	budget := m.width - 2
+	if budget < 1 {
+		budget = 1
 	}
-
-	return style.Render(keys + strings.Repeat(" ", gap) + brand)
+	keys := joinHelp(budget, []helpPiece{
+		{keyStyle.Render("↑↓") + descStyle.Render(i18n.Current.HelpScroll), false},
+		{keyStyle.Render("PgUp/Dn") + descStyle.Render(i18n.Current.HelpPage), false},
+		{keyStyle.Render("t") + descStyle.Render(i18n.Current.HelpLanguage), false},
+		{keyStyle.Render("Esc") + descStyle.Render(i18n.Current.HelpBack), true},
+	}, brandPlain, brand)
+	return oneLine(m.width, style, keys)
 }
 
 // scoreColor returns a color based on the fit score value, matching

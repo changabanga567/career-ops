@@ -1,25 +1,37 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import * as yaml from "js-yaml";
+import { pathToFileURL } from "node:url";
+import { hasYamlContent, loadYaml } from "@/lib/core/yaml-document.mjs";
 import { atomicWrite } from "@/lib/core/safe-write";
 import { resolveDataRoot } from "@/lib/core/data-root.mjs";
 import { getProfilePath } from "@/lib/core/profile-path.mjs";
-import { readTrackerFile } from "@/lib/core/tracker-files.mjs";
+import { portalsConfigPath as resolvePortalsPath } from "@/lib/portals-config.mjs";
+import { readTrackerFile, resolveTrackerPath, trackerLinkDirs } from "@/lib/core/tracker-files.mjs";
+import { cachedFileValue } from "@/lib/stat-file-cache.mjs";
 import { resolveCodeRoot, resolveRootScript } from "@/lib/core/code-root.mjs";
-import { parseApplications } from "@/lib/tracker-table.mjs";
+import { resolveEvalModeFiles } from "@/lib/core/eval-mode-files.mjs";
+import { carriesSampleEmail } from "@/lib/sample-profile.mjs";
+import { classifyTracker, parseApplications } from "@/lib/tracker-table.mjs";
+import { awaitingAge, agesByUrl } from "@/lib/home/awaiting-age.mjs";
 import { parseStatusLog } from "@/lib/pipeline-sankey.mjs";
+import { appliedDatesByRow, lastStatusChangeByRow } from "@/lib/application-dates.mjs";
 // Pipeline rows are parsed in a plain .mjs for the same reason as
 // tracker-table.mjs: so `node --test` can exercise the real parser.
 import { parseInbox, splitLines } from "@/lib/pipeline-table.mjs";
+import { reconcileInbox } from "@/lib/inbox-pending.mjs";
+import { profileAuthorizedRegions, profileTargetSeniority } from "@/lib/profile-keywords.mjs";
+import type { Seniority } from "@/lib/inbox";
 // One definition of the `{n}-RESERVED.md` convention, shared with
 // run-cli-support.mjs — see report-files.mjs for why it lives there.
 import { isReservedReportFile } from "@/lib/report-files.mjs";
-import { firstMarkdownLinkTarget } from "@/lib/posting-url.mjs";
+import { applyPostingUrl, firstMarkdownLinkTarget, postingHref, resolvePostingUrl, soleMarkdownLinkTarget } from "@/lib/posting-url.mjs";
+import { COMMUTE_FILE, parseCommuteTsv, type CommuteIndex } from "@/lib/pipeline-commute.mjs";
 import { resolvePdfIndexPath } from "@/lib/core/pdf-index";
 // Pure parser, no I/O — shared with the apply flow's CV resolver so the two
 // don't drift into two different definitions of "which report does this
 // index row belong to" (#2599, #2008 review).
-import { pdfIndexEntryForReport } from "@/lib/apply/cv-selection.mjs";
+import { pdfIndexEntriesByReport, readyReportNumbers } from "@/lib/apply/cv-selection.mjs";
 // The managed-block markers and the profile read live together in one plain
 // module, so rememberFact() (the block's only WRITER) and readMemory() (its
 // reader) cannot drift apart, and so the read rule is testable from web/tests.
@@ -27,11 +39,16 @@ import { NOTES_START, NOTES_END, profilePath as profileMemoryPath, readProfileMe
 import { normalizeMemoryFact } from "@/lib/memory-fact.mjs";
 
 /**
- * Resolve the career-ops "home" — the directory holding the user's sibling
- * files (cv.md, data/, reports/). In production the web/ app lives inside the
- * career-ops checkout, so the home is its parent (..). Dev overrides via
- * CAREER_OPS_ROOT to read the user's real (gitignored) data from a separate
- * checkout — see web/.env.local.
+ * Resolve the career-ops DATA root — the directory holding the user's files
+ * (cv.md, data/, reports/). Same precedence as the core: CAREER_OPS_ROOT →
+ * CAREER_OPS_DATA_DIR → `.career-ops-data` marker → `~/career-ops-data` when the
+ * checkout is a Claude Code plugin install copy → the checkout itself. For
+ * scripts, system modes and templates use resolveCodeRoot() (core/code-root.mjs).
+ *
+ * Throws UnsafeDataRootError (core/data-root.mjs) when an environment variable or
+ * the marker names a folder inside a plugin install copy, as the core does: that
+ * folder is deleted on the next plugin update. The error message is one line that
+ * names the setting to change; callers that report a bad data root surface it.
  */
 export function careerOpsRoot(): string {
   // `process.cwd()` is `<core>/web` for `next dev`/`next start`, so its parent is
@@ -58,6 +75,7 @@ export function careerOpsRoot(): string {
     process.env,
     path.resolve,
     path.join,
+    { homedir: os.homedir, realpath: fs.realpathSync, platform: process.platform },
   );
 }
 
@@ -94,19 +112,26 @@ export function trackerCanDelete(): boolean {
 function read(rel: string): string | null {
   try {
     return fs.readFileSync(path.join(careerOpsRoot(), rel), "utf8");
-  } catch {
-    return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
 }
 
-export type InboxJob = { url: string; company: string; role: string; location?: string; compensation?: string; done: boolean; postedAt?: string };
+export type InboxFit = { score: number; reason: string };
+export type InboxJob = { url: string; company: string; role: string; location?: string; compensation?: string; done: boolean; postedAt?: string; rankStamp?: string; fit?: InboxFit | null };
 
 /** Parse data/pipeline.md. The row grammar and its labeled-segment handling
  *  live in pipeline-table.mjs — see there for the column rules (#1015, #1017). */
-export function readInbox(): InboxJob[] {
-  const md = read("data/pipeline.md");
-  if (!md) return [];
-  return parseInbox(md);
+export function readInbox(applications: Pick<Application, "url">[] = readApplications()): InboxJob[] {
+  const file = path.join(careerOpsRoot(), "data", "pipeline.md");
+  // A missing pipeline.md is null here. Any other read error throws, so an
+  // unreadable inbox does not show up as an empty one (web/AGENTS.md).
+  const jobs = cachedFileValue(file, "inbox", (text) => parseInbox(text));
+  if (!jobs) return [];
+  // Copy each cached row before reconcile. reconcileInbox passes unmatched
+  // jobs through as-is, so a caller editing one would edit the cache.
+  return reconcileInbox(jobs.map((job) => ({ ...job })), applications);
 }
 
 /**
@@ -118,26 +143,231 @@ export function readInbox(): InboxJob[] {
  * a malformed row is skipped, never thrown (missing ≠ corrupt).
  */
 export function readScanDates(): Map<string, string> {
-  const tsv = read("data/scan-history.tsv");
-  const dates = new Map<string, string>();
-  if (!tsv) return dates;
-  const lines = splitLines(tsv);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line || (i === 0 && line.startsWith("url\t"))) continue; // skip header
-    const tab = line.indexOf("\t");
-    if (tab < 1) continue;
-    const url = line.slice(0, tab);
-    const firstSeen = line.slice(tab + 1).split("\t")[0]?.trim();
-    // keep the EARLIEST first_seen if a url recurs (it's "first" seen, after all)
-    if (/^\d{4}-\d{2}-\d{2}$/.test(firstSeen) && !dates.has(url)) dates.set(url, firstSeen);
+  const file = path.join(careerOpsRoot(), "data", "scan-history.tsv");
+  // Missing file: null, so an empty map. Other read errors throw.
+  const dates = cachedFileValue(file, "scan-dates", (tsv) => {
+    const parsed = new Map<string, string>();
+    const lines = splitLines(tsv);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line || (i === 0 && line.startsWith("url\t"))) continue;
+      const tab = line.indexOf("\t");
+      if (tab < 1) continue;
+      const url = line.slice(0, tab);
+      const firstSeen = line.slice(tab + 1).split("\t")[0]?.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(firstSeen) && !parsed.has(url)) parsed.set(url, firstSeen);
+    }
+    return parsed;
+  });
+  // Copy so a caller that mutates the Map cannot poison the cache.
+  return dates ? new Map(dates) : new Map();
+}
+
+/** Raw scan-history lines, reused until the file's mtime or size changes.
+ *  null when the file is absent. Other read errors throw, so a caller can
+ *  tell a missing history from a broken one. */
+export function readScanHistoryLines(): string[] | null {
+  const file = path.join(careerOpsRoot(), "data", "scan-history.tsv");
+  return cachedFileValue(file, "scan-lines", (text) => text.split("\n"));
+}
+
+/** The commute plugin's data/commute.tsv, parsed (pipeline-commute.mjs).
+ *  null when the file is absent: no plugin, so no column and no filter. Other
+ *  read errors throw, so the caller can report a broken file. Reused until the
+ *  file's mtime or size changes; callers must not mutate it. */
+export function readCommuteIndex(): CommuteIndex | null {
+  return cachedFileValue(path.join(careerOpsRoot(), COMMUTE_FILE), "commute", parseCommuteTsv);
+}
+
+type CloseDateModule = {
+  closeDatesByUrl: (text: string) => Map<string, string>;
+  closeDateForUrl: (index: Map<string, string>, url: string) => string;
+};
+
+let closeDateModule: CloseDateModule | null = null;
+
+async function loadCloseDateModule(): Promise<CloseDateModule | null> {
+  if (closeDateModule) return closeDateModule;
+  const file = path.join(
+    /* turbopackIgnore: true */ resolveCodeRoot(process.cwd(), process.env),
+    "lib",
+    "posting-close.mjs",
+  );
+  try {
+    const mod = (await import(/* webpackIgnore: true */ pathToFileURL(file).href)) as Partial<CloseDateModule>;
+    if (typeof mod.closeDatesByUrl !== "function" || typeof mod.closeDateForUrl !== "function") return null;
+    closeDateModule = mod as CloseDateModule;
+    return closeDateModule;
+  } catch {
+    return null;
   }
-  return dates;
+}
+
+/** Join scan-history `closes_at` onto tracker rows by posting URL.
+ *  Exact URL first, then the URL with the query string removed. A missing
+ *  file or module leaves the rows unchanged. Any other read error is thrown.
+ *  Success is cached. A failed import is not. */
+export async function withCloseDates(applications: Application[]): Promise<Application[]> {
+  const mod = await loadCloseDateModule();
+  if (!mod) return applications;
+  // Parsed once per scan-history version: the file can run to hundreds of MB,
+  // and re-parsing it on every request made each page load take seconds.
+  const file = path.join(careerOpsRoot(), "data", "scan-history.tsv");
+  const index = cachedFileValue(file, "close-dates", (text) => (text ? mod.closeDatesByUrl(text) : null));
+  if (!index) return applications;
+  return applications.map((app) => {
+    const href = postingHref(app.url);
+    if (!href) return app;
+    const day = mod.closeDateForUrl(index, href);
+    return day ? { ...app, closesAt: day } : app;
+  });
+}
+
+type AppliedDateModule = {
+  statusLogAppliedDates: (text: string) => Map<number, string>;
+  statusLogLastChanges: (text: string) => Map<number, string>;
+  resolveAppliedDate: (app: Application, statusLogDate: string | null) => { appliedDate: string | null; appDateSource: string };
+};
+
+let appliedDateModule: AppliedDateModule | null = null;
+
+async function loadAppliedDateModule(): Promise<AppliedDateModule | null> {
+  if (appliedDateModule) return appliedDateModule;
+  const file = path.join(
+    /* turbopackIgnore: true */ resolveCodeRoot(process.cwd(), process.env),
+    "followup-cadence.mjs",
+  );
+  try {
+    const mod = (await import(/* webpackIgnore: true */ pathToFileURL(file).href)) as Partial<AppliedDateModule>;
+    if (typeof mod.statusLogAppliedDates !== "function" || typeof mod.statusLogLastChanges !== "function" || typeof mod.resolveAppliedDate !== "function") return null;
+    appliedDateModule = mod as AppliedDateModule;
+    return appliedDateModule;
+  } catch {
+    return null;
+  }
+}
+
+/** Join each row's application date, kept apart from its evaluation date
+ *  (`date`). Read by the core's own rules, the ones the follow-up report uses:
+ *  see application-dates.mjs. A row with no recorded application gets "". A
+ *  missing core module leaves the rows unchanged, so the column shows "—".
+ *  Success is cached. A failed import is not. */
+export async function withAppliedDates(applications: Application[]): Promise<Application[]> {
+  const mod = await loadAppliedDateModule();
+  const log = readApplicationStatusLog();
+  if (!mod) return applications;
+  const dates = appliedDatesByRow(applications, log, mod);
+  const changed = lastStatusChangeByRow(applications, log, mod);
+  return applications.map((app) => ({ ...app, appliedDate: dates.get(app.n) ?? "", lastStatusChange: changed.get(app.n) ?? "" }));
+}
+
+type PostingFactsModule = {
+  postingFactsIndex: (scanHistory: string, livenessLog: string) => Map<string, unknown>;
+  postingFactsForUrl: (index: Map<string, unknown>, url: string) => unknown;
+};
+
+let postingFactsModule: PostingFactsModule | null = null;
+
+async function loadPostingFactsModule(): Promise<PostingFactsModule | null> {
+  if (postingFactsModule) return postingFactsModule;
+  const file = path.join(
+    /* turbopackIgnore: true */ resolveCodeRoot(process.cwd(), process.env),
+    "lib",
+    "posting-facts.mjs",
+  );
+  try {
+    const mod = (await import(/* webpackIgnore: true */ pathToFileURL(file).href)) as Partial<PostingFactsModule>;
+    if (typeof mod.postingFactsIndex !== "function" || typeof mod.postingFactsForUrl !== "function") return null;
+    postingFactsModule = mod as PostingFactsModule;
+    return postingFactsModule;
+  } catch {
+    return null;
+  }
+}
+
+/** Posting-facts index over scan-history.tsv and liveness-checks.tsv, built
+ *  once per version of the two files. A missing scan history is not cached:
+ *  the index is then built from the liveness log alone, which is small. The
+ *  index is shared between requests, so callers only read it. */
+function postingFacts(mod: PostingFactsModule): Map<string, unknown> {
+  const data = path.join(careerOpsRoot(), "data");
+  const liveness = path.join(data, "liveness-checks.tsv");
+  const index = cachedFileValue(
+    path.join(data, "scan-history.tsv"),
+    "posting-facts",
+    (text) => mod.postingFactsIndex(text, read("data/liveness-checks.tsv") ?? ""),
+    [liveness],
+  );
+  return index ?? mod.postingFactsIndex("", read("data/liveness-checks.tsv") ?? "");
+}
+
+/** Join the posted and reposted days from scan history onto tracker rows by
+ *  posting URL, then the Apply Link, then `fallbackUrl` (the report's URL
+ *  field), the first that yields a posting URL. A missing file or module
+ *  leaves the rows unchanged. */
+export async function withPostingDates(
+  applications: Application[],
+  fallbackUrl: (app: Application) => string = () => "",
+): Promise<Application[]> {
+  const mod = await loadPostingFactsModule();
+  if (!mod) return applications;
+  try {
+    fs.statSync(path.join(careerOpsRoot(), "data", "scan-history.tsv"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return applications;
+    throw error;
+  }
+  const index = postingFacts(mod);
+  return applications.map((app) => {
+    const href = resolvePostingUrl(app.url, app.applyLink) || applyPostingUrl(fallbackUrl(app), "", "");
+    const facts = href ? (mod.postingFactsForUrl(index, href) as { postedAt?: string; repostedAt?: string } | null) : null;
+    if (!facts) return app;
+    return { ...app, postedAt: facts.postedAt || undefined, repostedAt: facts.repostedAt || undefined };
+  });
+}
+
+export type AwaitingAge = ReturnType<typeof awaitingAge>;
+
+/** Per tracker row: days since the scan first saw the posting, days since the
+ *  board's posting date, and the last conclusive still-open check, keyed by row
+ *  number. `fallbackUrl` supplies the posting URL when the tracker cell has none.
+ *  Reads scan-history.tsv and liveness-checks.tsv only; never fetches. A
+ *  missing file or module leaves every fact unknown ("unchecked"), never guessed. */
+export async function readAwaitingAges(
+  applications: Application[],
+  today: string,
+  fallbackUrl: (app: Application) => string = () => "",
+): Promise<Record<string, AwaitingAge>> {
+  const mod = await loadPostingFactsModule();
+  const index = mod ? postingFacts(mod) : null;
+  const ages: Record<string, AwaitingAge> = {};
+  for (const app of applications) {
+    const href = postingHref(app.url) || fallbackUrl(app);
+    const facts = mod && index && href ? mod.postingFactsForUrl(index, href) : null;
+    ages[app.n] = awaitingAge(facts as Parameters<typeof awaitingAge>[0], today, app.closesAt ?? "");
+  }
+  return ages;
+}
+
+/** Same facts as readAwaitingAges, for raw inbox listings keyed by URL. */
+export async function readInboxAges(urls: string[], today: string): Promise<Record<string, AwaitingAge>> {
+  const mod = await loadPostingFactsModule();
+  const index = mod ? postingFacts(mod) : null;
+  return agesByUrl(
+    urls,
+    (url) => (mod && index ? (mod.postingFactsForUrl(index, url) as Parameters<typeof awaitingAge>[0]) : null),
+    today,
+  );
 }
 
 export type Application = {
   n: string;
+  /** Day the role was evaluated and entered in the tracker. */
   date: string;
+  /** Day the application was sent, from the status log or an `applied` note. "" when none is recorded. Absent until `withAppliedDates()` runs. */
+  appliedDate?: string;
+  /** Day the status last moved, from the status log. "" when the log has no entry. Absent until `withAppliedDates()` runs. */
+  lastStatusChange?: string;
   company: string;
   /** Intermediary channel (#1596): agency/recruiter firm, "—" for direct, "" when the tracker has no Via column. */
   via: string;
@@ -155,6 +385,12 @@ export type Application = {
   notes: string;
   /** Tracker's `URL` column. A raw URL or a markdown link. "" when the column is absent. */
   url: string;
+  /** Calendar day the posting closes, from scan history. Absent when that file has no day for this URL. */
+  closesAt?: string;
+  /** Board posting date from scan history (YYYY-MM-DD). Absent when the scan has none. */
+  postedAt?: string;
+  /** Newest relisting day from scan history, see lib/posting-facts.mjs. Absent when never relisted. */
+  repostedAt?: string;
 };
 
 /**
@@ -166,15 +402,33 @@ export type Application = {
  * to the running system checkout for that system-layer alias table.
  */
 export function readApplications(): Application[] {
+  const root = careerOpsRoot();
+  const file = resolveTrackerPath(root);
+  const codeRoot = resolveCodeRoot(process.cwd(), process.env);
+  // Parsed rows follow tracker-aliases.json as well as the tracker. A header
+  // rename in that file must not keep serving the old columns.
+  const aliasFiles = [...new Set([
+    path.resolve(root, "tracker-aliases.json"),
+    path.resolve(codeRoot, "tracker-aliases.json"),
+  ])];
+  const rows = cachedFileValue(file, "applications", (md) =>
+    parseApplications(md, root, codeRoot) as Application[],
+    aliasFiles,
+  );
+  // A new array of new row objects each call. The cache keeps the parsed rows;
+  // a caller that pushes, splices or edits a field cannot poison the next read,
+  // and each request gets its own list identity for React. Row fields are
+  // strings, so a shallow copy is enough.
+  return rows ? rows.map((row) => ({ ...row })) : [];
+}
+
+export type TrackerShape = "missing" | "empty" | "malformed" | "rows";
+
+/** Same file readApplications uses. Missing, empty, and damaged stay distinct
+ *  so the pipeline does not tell every zero-row case to clear the search. */
+export function readTrackerShape(): TrackerShape {
   const md = readTrackerFile(careerOpsRoot());
-  if (!md) return [];
-  // parseApplications derives each row from WEB_FIELD (tracker-table.mjs), so
-  // its keys are exactly this type's field names by construction — adding a
-  // tracker column is the two edits described there (WEB_FIELD + Application),
-  // never a hand-written return-shape list that the two could drift from. The
-  // third argument is the running system checkout, so a data-only root (no
-  // tracker-aliases.json of its own) still resolves headers correctly.
-  return parseApplications(md, careerOpsRoot(), path.resolve(process.cwd(), "..")) as Application[];
+  return classifyTracker(md, careerOpsRoot(), resolveCodeRoot(process.cwd(), process.env));
 }
 
 export type StatusLogRow = {
@@ -215,10 +469,10 @@ export async function pdfReadyForReport(n: string): Promise<boolean> {
 }
 
 export type PdfPathForReportResult =
-  | { status: "found"; path: string }
+  | { status: "found"; path: string; html: string | null }
   | { status: "not-found" }
   | { status: "invalid" }
-  | { status: "rejected" };
+  | { status: "rejected"; html: string | null };
 
 /** The exact PDF path indexed for this report number, or null if none exists
  *  (malformed id, no index row, the indexed file is missing on disk, or the
@@ -229,40 +483,74 @@ export type PdfPathForReportResult =
  *  The manifest path comes from the core's resolvePdfIndexPath (ACL, honors
  *  CAREER_OPS_PDF_INDEX) rather than a hardcoded "data/pdf-index.tsv" literal
  *  — the exact class of bug that #2471 fixed in the core, once, for every
- *  reader. The parsing itself is pdfIndexEntryForReport, a pure function
+ *  reader. The parsing itself is pdfIndexEntriesByReport, a pure function
  *  shared with the apply flow's own CV resolver (cv-selection.mjs) so there
  *  is one definition of "which row matches this report", not two. */
 export async function pdfPathStatusForReport(n: string, kind: "cv" | "cover" = "cv"): Promise<PdfPathForReportResult> {
   const target = pdfIndexTarget(n);
   if (target === null) return { status: "invalid" };
-  const indexPath = await resolvePdfIndexPath();
-  if (!indexPath) return { status: "not-found" };
-  let tsv: string;
-  try {
-    tsv = fs.readFileSync(indexPath, "utf8");
-  } catch {
-    return { status: "not-found" };
-  }
+  const entries = await indexedPdfEntries(kind);
+  if (!entries) return { status: "not-found" };
+  const entry = entries.get(target);
+  if (!entry) return { status: "not-found" };
   const root = careerOpsRoot();
-  const entry = pdfIndexEntryForReport(tsv, target, kind);
-  if (!entry.found) return { status: "not-found" };
-  if (!entry.path) return { status: "rejected" };
-  // The manifest is a user-layer file (generate-pdf.mjs writes it, but nothing
-  // stops a hand edit) turned into a filesystem read that this route then
-  // serves — the path must be contained BY CONSTRUCTION, not by trusting the
-  // writer. Rows are written relative to the WORKSPACE root (careerOpsRoot()),
-  // not to the manifest's own data/ directory — same base the pre-ACL version
-  // of this function used — and must stay under the project's output/ tree.
-  const abs = path.resolve(root, entry.path);
   const outputDir = path.resolve(root, "output");
-  if (!abs.startsWith(outputDir + path.sep)) return { status: "rejected" };
-  // Scoped to outputDir, not the broader root: the lexical startsWith check
-  // above only rejects an unresolved path outside output/, but a symlink
-  // PLACED under output/ can still resolve to somewhere else inside root
-  // (e.g. reports/) and pass a root-scoped realpath check — serving a file
-  // this route was never meant to expose.
-  if (!isRegularContainedFile(abs, outputDir)) return { status: "rejected" };
-  return { status: "found", path: abs };
+  // Studio can still open the recorded HTML when the PDF is unavailable.
+  const html = entry.html ? containedOutputFile(root, outputDir, entry.html) : null;
+  if (!entry.path) return { status: "rejected", html };
+  const abs = containedOutputFile(root, outputDir, entry.path);
+  if (!abs) return { status: "rejected", html };
+  return { status: "found", path: abs, html };
+}
+
+/** The members of `reports` whose indexed CV PDF exists under output/ right
+ *  now, i.e. every n in `reports` for which pdfPathStatusForReport(n) is
+ *  "found". The pipeline list needs this for every tracker row: asking
+ *  pdfPathStatusForReport once per row re-resolved the data root and re-read
+ *  the manifest once per row, which took 8 s on a 5,000-row tracker (#6974).
+ *  Here the manifest is read once, and only rows for the asked-about reports
+ *  are stat'ed: manifest rows for reports no longer in the tracker cost
+ *  nothing, and an empty tracker checks no files at all. */
+export async function pdfReadyReportNumbers(reports: ReadonlySet<number>): Promise<Set<number>> {
+  if (reports.size === 0) return new Set();
+  const entries = await indexedPdfEntries("cv");
+  if (!entries) return new Set();
+  const root = careerOpsRoot();
+  const outputDir = path.resolve(root, "output");
+  return readyReportNumbers(entries, reports, (rel: string) => containedOutputFile(root, outputDir, rel) !== null);
+}
+
+/** Parsed manifest, report number -> first entry of that kind. Reused until
+ *  the manifest's mtime or size changes; the entries are only read, never
+ *  mutated, so callers share the cached Map. null when there is no manifest
+ *  or it cannot be read (same answer the per-call read gave: "not found"). */
+async function indexedPdfEntries(kind: "cv" | "cover"): Promise<Map<number, { path: string | null; html: string | null }> | null> {
+  const indexPath = await resolvePdfIndexPath();
+  if (!indexPath) return null;
+  try {
+    return cachedFileValue(indexPath, `pdf-index-${kind}`, (tsv) => pdfIndexEntriesByReport(tsv, kind));
+  } catch {
+    return null;
+  }
+}
+
+/** Absolute path of a manifest-relative file, or null unless it is a regular
+ *  file contained in output/.
+ *
+ *  The manifest is a user-layer file (generate-pdf.mjs writes it, but nothing
+ *  stops a hand edit) turned into a filesystem read that the viewer route then
+ *  serves — the path must be contained BY CONSTRUCTION, not by trusting the
+ *  writer. Rows are written relative to the WORKSPACE root (careerOpsRoot()),
+ *  not to the manifest's own data/ directory — same base the pre-ACL version
+ *  of this lookup used — and must stay under the project's output/ tree.
+ *  The realpath check is scoped to outputDir, not the broader root: the
+ *  lexical startsWith check only rejects an unresolved path outside output/,
+ *  but a symlink PLACED under output/ can still resolve to somewhere else
+ *  inside root (e.g. reports/) and pass a root-scoped realpath check. */
+function containedOutputFile(root: string, outputDir: string, rel: string): string | null {
+  const abs = path.resolve(root, rel);
+  if (!abs.startsWith(outputDir + path.sep)) return null;
+  return isRegularContainedFile(abs, outputDir) ? abs : null;
 }
 
 export async function pdfPathForReport(n: string): Promise<string | null> {
@@ -277,42 +565,30 @@ export async function pdfPathForReport(n: string): Promise<string | null> {
  * the CV takeover; in-between (CV but no profile) → gentle nudges; established.
  */
 export type LifecyclePhase = "first-run" | "in-between" | "established";
+/** Absolute portals.yml path: CAREER_OPS_PORTALS when set, else <root>/portals.yml. */
+export function portalsConfigPath(root = careerOpsRoot(), env: NodeJS.ProcessEnv = process.env): string {
+  return resolvePortalsPath(root, env);
+}
 /**
  * Server-side lifecycle, mirroring the core doctor.mjs prerequisite list with the
- * SAME existsSync semantics (the SSOT the OnboardingBanner already reads via
- * /api/doctor). The 4 user-layer prereqs: cv.md, config/profile.yml,
+ * same missing-file and empty-YAML checks. The 4 user-layer prereqs: cv.md, config/profile.yml,
  * modes/_profile.md, portals.yml (or CAREER_OPS_PORTALS).
  *   - first-run  → a TRULY empty install (no cv AND no data): the CV takeover.
  *     CRITICAL back-compat (maintainer): NEVER force onboarding on a user who
  *     already has data (a full pipeline/tracker with no cv.md is valid).
  *   - in-between → has cv/data but setup incomplete: dashboard + the nudge banner.
- *   - established → all 4 prereqs present.
- * onboardingNeeded mirrors doctor.mjs: true if ANY prereq is missing → show banner.
+ *   - established → all 4 prereqs present and both YAML files contain settings.
  */
-/** Absolute portals.yml path: CAREER_OPS_PORTALS when set, else <root>/portals.yml. */
-export function portalsConfigPath(root = careerOpsRoot(), env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.CAREER_OPS_PORTALS?.trim();
-  return override ? path.resolve(override) : path.join(root, "portals.yml");
-}
-
 export function doctorState(snapshot?: Pick<PipelineSummary, "applications" | "inbox">): {
   phase: LifecyclePhase;
   onboardingNeeded: boolean;
   missing: string[];
+  /** config/profile.yml still carries the example's sample email (doctor's reason). */
+  sampleProfile: boolean;
   hasCv: boolean;
   hasData: boolean;
 } {
   const root = careerOpsRoot();
-  const has = (rel: string) => {
-    try {
-      // The profile is where getProfilePath() says, not always <root>/config/profile.yml,
-      // so this agrees with core's `node doctor.mjs --json` under CAREER_OPS_PROFILE.
-      const file = rel === "config/profile.yml" ? getProfilePath(root) : path.join(root, rel);
-      return fs.existsSync(file);
-    } catch {
-      return false;
-    }
-  };
   // Keep this list shaped like doctor.mjs USER_LAYER_PREREQS so the #2369
   // freeze in test-all.mjs can grep the paths. portals.yml alone resolves
   // through portalsConfigPath (CAREER_OPS_PORTALS when set).
@@ -322,26 +598,49 @@ export function doctorState(snapshot?: Pick<PipelineSummary, "applications" | "i
     ["modes/_profile.md", "modes/_profile.md"],
     ["portals.yml", "portals.yml"],
   ];
-  const missing = prereqs
-    .filter(([rel]) => {
-      if (rel === "portals.yml") {
-        try {
-          return !fs.existsSync(portalsConfigPath(root));
-        } catch {
-          return true;
+  const missing: string[] = [];
+  let emptyYaml = false;
+  let sampleProfile = false;
+  for (const [rel, label] of prereqs) {
+    let file: string;
+    try {
+      if (rel === "portals.yml") file = portalsConfigPath(root);
+      else if (rel === "config/profile.yml") file = getProfilePath(root);
+      else file = path.join(root, rel);
+    } catch {
+      missing.push(label);
+      continue;
+    }
+    if (!fs.existsSync(file)) {
+      missing.push(label);
+      continue;
+    }
+    if (rel === "config/profile.yml" || rel === "portals.yml") {
+      try {
+        // Malformed or unreadable files are diagnosed elsewhere and must not
+        // be offered for replacement.
+        const source = fs.readFileSync(file, "utf8");
+        const hasContent = hasYamlContent(source);
+        const value = loadYaml(source);
+        emptyYaml ||= value == null || (Object.prototype.toString.call(value) === "[object Object]" && Object.keys(value as object).length === 0);
+        // Mirror doctor's sample-profile check: still the example's email.
+        if (rel === "config/profile.yml" && hasContent) {
+          const example = path.join(resolveCodeRoot(process.cwd(), process.env), "config", "profile.example.yml");
+          if (fs.existsSync(example)) sampleProfile = carriesSampleEmail(source, fs.readFileSync(example, "utf8"));
         }
+      } catch {
+        // Match doctor.mjs when a file exists but cannot be read.
       }
-      return !has(rel);
-    })
-    .map(([, label]) => label);
-  const hasCv = has("cv.md");
+    }
+  }
+  const hasCv = !missing.includes("cv.md");
   // Home already reads these files. Reuse that snapshot so its setup check
   // neither parses the tracker twice nor disagrees with the rendered queue.
   const hasData = (snapshot?.applications ?? readApplications()).length > 0 ||
     (snapshot?.inbox ?? readInbox()).some((j) => !j.done);
-  const onboardingNeeded = missing.length > 0;
+  const onboardingNeeded = missing.length > 0 || emptyYaml || sampleProfile;
   const phase: LifecyclePhase = !hasCv && !hasData ? "first-run" : onboardingNeeded ? "in-between" : "established";
-  return { phase, onboardingNeeded, missing, hasCv, hasData };
+  return { phase, onboardingNeeded, missing, sampleProfile, hasCv, hasData };
 }
 
 export type PipelineSummary = {
@@ -354,13 +653,14 @@ export type PipelineSummary = {
 export function pipelineSummary(): PipelineSummary {
   const root = careerOpsRoot();
   const scanDates = readScanDates();
+  const applications = readApplications();
   return {
     root,
     rootExists: fs.existsSync(root),
     // join the freshness date (first_seen) onto each raw posting — the inbox's
     // triage view orders/faceted-filters on it entirely client-side.
-    inbox: readInbox().map((j) => ({ ...j, postedAt: j.postedAt ?? scanDates.get(j.url) })),
-    applications: readApplications(),
+    inbox: readInbox(applications).map((j) => ({ ...j, postedAt: j.postedAt ?? scanDates.get(j.url) })),
+    applications,
   };
 }
 
@@ -387,28 +687,110 @@ export type ReportData = { content: string; file: string };
  *  empty sentinel instead of the real report, making the report body and the
  *  Apply/PDF-ready checks disappear. */
 export function findReportFile(n: string): string | null {
-  if (!/^\d+$/.test(n)) return null;
-  const target = Number(n);
+  const target = reportNumber(n);
+  if (target === null) return null;
   const root = careerOpsRoot();
   const app = readApplications().find((a) => parseInt(a.n, 10) === target);
-  const linked = firstMarkdownLinkTarget(app?.report);
-  if (linked) {
-    const p = path.resolve(root, "data", linked);
-    // Containment: a hand-edited link must not resolve outside the project.
-    if (p.endsWith(".md") && !isReservedReportFile(p) && containedRealpath(p, root)) return p;
-  }
-  let files: string[];
+  return resolveReportFile(target, app?.report, root, () => listReportFiles(root));
+}
+
+export function requestReportReader(): (app: Pick<Application, "n" | "report">) => ReportData | null {
+  const root = careerOpsRoot();
+  let files: string[] | null | undefined;
+  const listReports = () => (files === undefined ? (files = listReportFiles(root)) : files);
+  return (app) => {
+    const target = reportNumber(app.n);
+    return target === null ? null : readReportFile(resolveReportFile(target, app.report, root, listReports));
+  };
+}
+
+function reportNumber(n: string): number | null {
+  return /^\d+$/.test(n) ? Number(n) : null;
+}
+
+function listReportFiles(root: string): string[] | null {
   try {
-    files = fs.readdirSync(path.join(root, "reports"));
-  } catch {
-    return null;
+    return fs.readdirSync(path.join(root, "reports"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
-  const match = files.find(
+}
+
+function resolveReportFile(
+  target: number,
+  report: string | undefined,
+  root: string,
+  listReports: () => string[] | null,
+): string | null {
+  const linked = linkedReportFile({ report }, root);
+  if (linked) return linked;
+  const match = listReports()?.find(
     (f) => f.endsWith(".md") && !isReservedReportFile(f) && parseInt(f, 10) === target,
   );
   if (!match) return null;
   const p = path.join(root, "reports", match);
   return containedRealpath(p, root) ? p : null;
+}
+
+/** The paths a tracker row's own Report link can name, in the order the core
+ *  tries them (tracker-utils.mjs findDeadReportLink): from the tracker's own
+ *  folder (#760), realpathed and then as given (#5374), then from the data
+ *  root for legacy root-relative links. Empty when the cell has no link or the
+ *  link is not a non-reserved `.md`. `readTarget` picks the link from the
+ *  cell. Not checked for containment: callers do that. */
+function linkedReportPaths(
+  app: { report?: string } | undefined,
+  root: string,
+  readTarget: (cell: string | undefined) => string | null = firstMarkdownLinkTarget,
+): string[] {
+  const linked = readTarget(app?.report);
+  if (!linked) return [];
+  const paths = [...trackerLinkDirs(root), root].map((dir) => path.resolve(dir, linked));
+  return [...new Set(paths)].filter((p) => p.endsWith(".md") && !isReservedReportFile(p));
+}
+
+/** The first of linkedReportPaths that resolves inside the project. */
+function linkedReportFile(app: { report?: string } | undefined, root: string): string | null {
+  // Containment: a hand-edited link must not resolve outside the project.
+  return linkedReportPaths(app, root).find((p) => containedRealpath(p, root)) ?? null;
+}
+
+/** Text of the report a tracker row links to, or null. The What's New
+ *  suppression reads its `**URL:**` (lib/whats-new-suppression.mjs). Link
+ *  only, never findReportFile's number fallback: row and report numbers drift
+ *  apart (#1733), and a guessed report would hand the row another posting's
+ *  URL. For the same reason the cell must be exactly one link, as the core's
+ *  `soleMarkdownLink` asks: with two, which one is the evaluated report is a
+ *  guess. Null (no sole link, or the report is missing) means "URL unknown"
+ *  there and falls back to the company + role match. Any other read failure
+ *  throws: a report that exists but cannot be read is broken, and reading it
+ *  as unknown would hide a second posting with the same title with no
+ *  signal. */
+export function readLinkedReport(app: { report?: string }): string | null {
+  const root = careerOpsRoot();
+  for (const file of linkedReportPaths(app, root, soleMarkdownLinkTarget)) {
+    try {
+      // containedRealpath's check, inline: it reads every resolution failure as
+      // "not found", and here only ENOENT and ENOTDIR may. A reports dir
+      // without traversal permission (EACCES) or a symlink loop (ELOOP) is
+      // broken, not absent.
+      if (!fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep)) continue;
+      // Reports live in the user's runtime checkout, outside the web build graph.
+      return fs.readFileSync(/* turbopackIgnore: true */ file, "utf8");
+    } catch (err) {
+      // Not in this folder, or deleted since it resolved: try the next one.
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      // EISDIR's message names no file, so name it here.
+      throw new Error(
+        `report ${path.relative(root, file)} could not be read: ${(err as Error)?.message ?? "unknown error"}`,
+        { cause: err },
+      );
+    }
+  }
+  // No link, or no folder holds the report: unknown.
+  return null;
 }
 
 /** True containment check: resolves symlinks before comparing, so a link
@@ -430,7 +812,10 @@ export function isRegularContainedFile(p: string, root: string): boolean {
 }
 
 export function readReport(n: string): ReportData | null {
-  const file = findReportFile(n);
+  return readReportFile(findReportFile(n));
+}
+
+function readReportFile(file: string | null): ReportData | null {
   if (!file) return null;
   try {
     // Reports live in the user's runtime checkout, outside the web build graph.
@@ -475,8 +860,22 @@ export function rememberFact(fact: string): "ok" | "deduped" | "error" {
     let md = "";
     try {
       md = fs.readFileSync(p, "utf8");
-    } catch {
-      md = "";
+    } catch (err) {
+      // ENOENT is the only failure that honestly means "no profile yet", and it
+      // has to keep working: a user who has never customised anything has no
+      // modes/_profile.md and the first remembered fact creates it.
+      //
+      // Every OTHER error means the file is THERE and could not be read, and
+      // md = "" is then catastrophic rather than merely wrong. The append path
+      // below asks `md.trim() ? ... : "# Profile customization\n"`, so an
+      // unreadable profile takes the "empty" branch and atomicWrite()s a
+      // one-line stub OVER the user's hand-written archetypes, North Star,
+      // negotiation scripts and proof points — the file AGENTS.md defines as
+      // User Layer and says is NEVER auto-updated.
+      //
+      // Losing a read is recoverable; losing the file is not. So anything that
+      // is not ENOENT refuses the write.
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return "error";
     }
     const i = md.indexOf(NOTES_START);
     const j = md.indexOf(NOTES_END);
@@ -524,107 +923,68 @@ export type LanguageConfig = {
   modesDirs: string[];
   /** The primary market's evaluation-mode file, repo-root-relative. Default "modes/oferta.md". */
   evalModeFile: string;
+  /** modes/_shared.md, then each declared market's `_shared.md`, primary first. */
+  sharedFiles: string[];
+  /** modes/oferta.md, then the primary market's evaluation mode when it is not oferta.md. */
+  evaluationFiles: string[];
 };
-
-/**
- * A `modes_dir` value we are willing to turn into a filesystem path.
- *
- * profile.yml is user-editable and this value is used to read a directory and
- * to build a path handed to an agent, so it is validated rather than trusted:
- * a crafted `modes/../../etc` must not escape the checkout. Rejecting falls
- * back to the default, which is always correct, never dangerous.
- */
-const MODES_DIR_RE = /^modes(?:\/[A-Za-z0-9_-]+)?$/;
-
-/**
- * Every localized evaluation mode's title line states the block range it
- * produces — "Valutazione completa A-F", "完整的 A-G 维度评估", "전체 평가 A-G".
- * Older translations say A-F and newer ones A-G (Block G, posting legitimacy),
- * so both count; the dash may be ASCII or typographic.
- *
- * This is what identifies the evaluation mode inside a market directory, in
- * preference to a hardcoded {dir → filename} map. A map would have to list all
- * 18 market directories that exist today and would silently go stale the next
- * time a translation lands — the exact class of bug this function is fixing.
- * Verified against every market directory in the repo: each contains exactly
- * one file whose title line matches, and no apply-mode collides.
- */
-const EVAL_MODE_TITLE_RE = /A[-\u2010-\u2015][FG]/;
-
-const DEFAULT_EVAL_MODE = "modes/oferta.md";
-
-/**
- * Find the evaluation mode inside a market directory. Returns the default when
- * the directory is unreadable or nothing in it looks like an evaluation mode —
- * a wrong-but-working English evaluation beats a run that cannot start.
- */
-function resolveEvalModeFile(root: string, modesDir: string): string {
-  if (modesDir === "modes") return DEFAULT_EVAL_MODE;
-  let names: string[];
-  try {
-    names = fs.readdirSync(path.join(root, modesDir));
-  } catch {
-    return DEFAULT_EVAL_MODE;
-  }
-  for (const name of names.sort()) {
-    // `_shared.md`, `_profile.md` and friends are includes, never entry points.
-    if (!name.endsWith(".md") || name.startsWith("_") || name === "README.md") continue;
-    try {
-      const first = fs.readFileSync(path.join(root, modesDir, name), "utf8").split("\n", 1)[0] ?? "";
-      if (EVAL_MODE_TITLE_RE.test(first)) return `${modesDir}/${name}`;
-    } catch {
-      /* unreadable file — keep looking */
-    }
-  }
-  return DEFAULT_EVAL_MODE;
-}
 
 /**
  * Read the language configuration. Never throws: a missing or malformed
  * profile.yml yields the English/global default, because a broken config
  * should degrade the market vocabulary, not block every evaluation.
+ *
+ * Which market directories and evaluation mode apply comes from
+ * core/eval-mode-files.mjs, the byte copy of the resolver every CLI evaluation
+ * engine uses, so the web and the engines score a posting under the same rules.
  */
 export function readLanguageConfig(): LanguageConfig {
+  // The profile is the user's (data root); the market mode directories it names
+  // are system files and live in the code checkout.
   const root = careerOpsRoot();
-  let modesDirs = ["modes"];
+  const codeRoot = resolveCodeRoot(process.cwd(), process.env);
+  let modesDir: unknown;
   let output = "en";
   try {
-    const parsed = yaml.load(fs.readFileSync(getProfilePath(root), "utf8"));
+    const parsed = loadYaml(fs.readFileSync(getProfilePath(root), "utf8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const language = (parsed as Record<string, unknown>).language;
       if (language && typeof language === "object" && !Array.isArray(language)) {
         const l = language as Record<string, unknown>;
         if (typeof l.output === "string" && l.output.trim()) output = l.output.trim();
-        // modes_dir may be a single declared market (string, the historical
-        // shape) or a list of simultaneously declared candidate markets
-        // (#3793). Either shape normalizes to a string array here; an empty
-        // or fully-invalid list falls back to the ["modes"] default.
-        const rawModesDir = l.modes_dir;
-        const rawCandidates = Array.isArray(rawModesDir) ? rawModesDir : [rawModesDir];
-        const resolveDeclaredDir = (value: unknown): string | null => {
-          if (typeof value !== "string" || !value.trim()) return null;
-          const candidate = value.trim().replace(/\/+$/, "");
-          if (!MODES_DIR_RE.test(candidate)) return null;
-          return fs.existsSync(path.join(root, candidate)) ? candidate : null;
-        };
-        // The first declared entry is primary. Do not filter it away and
-        // silently promote a later market into the evaluation slot. This
-        // mirrors gemini-eval.mjs: invalid primary -> default modes, while
-        // valid secondary markets remain available as shared context.
-        const primary = resolveDeclaredDir(rawCandidates[0]);
-        const extras = rawCandidates.slice(1).map(resolveDeclaredDir).filter(
-          (value): value is string => value !== null,
-        );
-        if (primary) {
-          modesDirs = [primary, ...extras];
-        } else if (extras.length) {
-          modesDirs = ["modes", ...extras.filter((dir) => dir !== "modes")];
-        }
+        modesDir = l.modes_dir;
       }
     }
   } catch {
     /* no profile yet, or malformed — defaults are correct */
   }
-  const modesDir = modesDirs[0];
-  return { output, modesDir, modesDirs, evalModeFile: resolveEvalModeFile(root, modesDir) };
+  const { markets, evalModeFile, sharedFiles, evaluationFiles, warnings } = resolveEvalModeFiles(codeRoot, modesDir);
+  // A skipped modes_dir entry falls back to English; the server log says why.
+  for (const warning of warnings) console.warn(`readLanguageConfig: language.${warning}`);
+  return { output, modesDir: markets[0], modesDirs: markets, evalModeFile, sharedFiles, evaluationFiles };
+}
+
+export type TriageProfile = {
+  /** regions the candidate may work from → the "location may not be eligible" warning */
+  authorizedRegions: string[];
+  /** least-senior level the candidate targets → the below-target warning */
+  targetSeniority: Seniority | null;
+};
+
+/** The candidate's own triage config from config/profile.yml, so the inbox's
+ *  zero-token warnings (location eligibility, seniority below target) reflect
+ *  WHOEVER is using the app, never a hardcoded profile. They complement inbox
+ *  fit (core/inbox-rank.mjs), which only ever adds points: these flag the rows
+ *  fit cannot see are a poor match. Best-effort: a bare checkout or malformed
+ *  profile yields no warnings (inbox fit reports profile errors already). */
+export function readTriageProfile(): TriageProfile {
+  try {
+    const parsed = loadYaml(fs.readFileSync(getProfilePath(careerOpsRoot()), "utf8"));
+    return {
+      authorizedRegions: profileAuthorizedRegions(parsed),
+      targetSeniority: profileTargetSeniority(parsed),
+    };
+  } catch {
+    return { authorizedRegions: [], targetSeniority: null };
+  }
 }

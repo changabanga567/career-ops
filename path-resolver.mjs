@@ -1,34 +1,178 @@
-import { resolve, dirname, join, basename, parse, sep } from 'path';
+import { resolve, dirname, join, basename, parse, sep, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, readFileSync, realpathSync } from 'fs';
+import { homedir } from 'os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+// The directories under Claude Code's plugins root that hold a plugin's files
+// on Claude Code's behalf: cache/ (the per-version copy an install loads),
+// marketplaces/ (the marketplace clone, re-fetched on refresh) and synced/
+// (plugins synced from claude.ai). Claude Code replaces each of them on its
+// own schedule, so none of them can hold a user's files.
+const PLUGIN_COPY_SUBDIRS = ['cache', 'marketplaces', 'synced'];
+
 /**
- * Returns the resolved career-ops data directory root.
- * Priority: process.env.CAREER_OPS_ROOT or process.env.CAREER_OPS_DATA_DIR >
- * .career-ops-data marker file > codebase root (__dirname).
- * 
- * @returns {string} Absolute path to the data root
+ * Claude Code's plugins roots: CLAUDE_CODE_PLUGIN_CACHE_DIR when set, and
+ * `plugins/` under the config directory (CLAUDE_CONFIG_DIR, else ~/.claude).
+ * Both are listed because the variable may be set for one process and not
+ * another, and a copy under either is still a copy.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[]}
  */
-export function getCareerOpsRoot() {
+export function claudePluginsRoots(env = process.env) {
+  const roots = [];
+  const cacheDir = env.CLAUDE_CODE_PLUGIN_CACHE_DIR?.trim();
+  if (cacheDir) roots.push(resolve(cacheDir));
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
+  roots.push(join(configDir ? resolve(configDir) : join(homedir(), '.claude'), 'plugins'));
+  return roots;
+}
+
+// The path with its symlinks resolved. A path not on disk yet resolves through
+// its nearest existing ancestor, so `<link-to-plugin-copy>/new-data` reads as
+// inside the copy just like `<link>` does (#7026). Null when nothing resolves.
+function realSpelling(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    // Not on disk yet: resolve the nearest ancestor that is.
+  }
+  const missing = [];
+  let current = resolve(path);
+  for (;;) {
+    const parent = dirname(current);
+    if (parent === current) return null;
+    missing.unshift(basename(current));
+    current = parent;
+    try {
+      return join(realpathSync(current), ...missing);
+    } catch {
+      // Keep walking up.
+    }
+  }
+}
+
+function spellings(path) {
+  const out = [resolve(path)];
+  const real = realSpelling(path);
+  if (real) out.push(real);
+  return process.platform === 'win32' ? out.map((p) => p.toLowerCase()) : out;
+}
+
+function isWithin(child, parent) {
+  const rel = relative(parent, child);
+  // A '..' segment leaves the parent; a name like '..local' stays inside it.
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * True when `dir` is inside a copy Claude Code keeps for an installed plugin
+ * (see PLUGIN_COPY_SUBDIRS). A checkout loaded in place, such as a marketplace
+ * added from a local path or a project's .claude/skills/, is not a copy.
+ *
+ * @param {string} [dir] Defaults to this file's own directory: the code root
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function isPluginInstallCopy(dir = __dirname, env = process.env) {
+  const candidates = spellings(dir);
+  return claudePluginsRoots(env).some((root) => PLUGIN_COPY_SUBDIRS.some((sub) => {
+    const parents = spellings(join(root, sub));
+    return candidates.some((c) => parents.some((p) => isWithin(c, p)));
+  }));
+}
+
+/**
+ * Where a plugin install keeps the user's files when neither the environment
+ * nor a marker says where: ~/career-ops-data.
+ *
+ * @returns {string}
+ */
+export function pluginDefaultDataRoot() {
+  return join(homedir(), 'career-ops-data');
+}
+
+/**
+ * Thrown by getCareerOpsRoot() when an explicit data root (an environment
+ * variable or the marker file) resolves inside a plugin install copy. Claude
+ * Code deletes that copy on the next plugin update, so every write there would
+ * be lost. The override is refused rather than redirected: it names a folder
+ * on purpose, and silently writing somewhere else would hide the mistake.
+ */
+export class UnsafeDataRootError extends Error {
+  constructor(root, source) {
+    super(
+      `${source} points inside a Claude Code plugin install (${root}), which Claude Code replaces on every plugin update. ` +
+      `Set it to a folder outside ~/.claude/plugins, or remove it to use ${pluginDefaultDataRoot()}.`,
+    );
+    this.name = 'UnsafeDataRootError';
+    this.code = 'CAREER_OPS_UNSAFE_DATA_ROOT';
+    this.root = root;
+    this.source = source;
+  }
+}
+
+function explicitRoot(root, source) {
+  if (isPluginInstallCopy(root)) throw new UnsafeDataRootError(root, source);
+  return root;
+}
+
+/**
+ * The code root: the career-ops checkout that holds this file, the scripts,
+ * `modes/`, `templates/` and the rest of the System Layer. Look up a system
+ * file here, never under getDataRoot(): the two differ whenever the data root
+ * is overridden (CAREER_OPS_ROOT, CAREER_OPS_DATA_DIR, the .career-ops-data
+ * marker, or a plugin install).
+ *
+ * @returns {string} Absolute path to the code checkout
+ */
+export function getCodeRoot() {
+  return __dirname;
+}
+
+/**
+ * Returns the resolved career-ops data directory root: the User Layer.
+ * Priority: process.env.CAREER_OPS_ROOT or process.env.CAREER_OPS_DATA_DIR >
+ * .career-ops-data marker file > ~/career-ops-data when the code root is a
+ * Claude Code plugin install copy > codebase root (__dirname).
+ *
+ * @returns {string} Absolute path to the data root
+ * @throws {UnsafeDataRootError} When the environment or the marker names a
+ *   folder inside a plugin install copy
+ */
+export function getDataRoot() {
+  const envName = process.env.CAREER_OPS_ROOT?.trim() ? 'CAREER_OPS_ROOT' : 'CAREER_OPS_DATA_DIR';
   const env = process.env.CAREER_OPS_ROOT?.trim() || process.env.CAREER_OPS_DATA_DIR?.trim();
   if (env) {
-    return resolve(__dirname, env);
+    return explicitRoot(resolve(__dirname, env), envName);
   }
   const markerFile = join(__dirname, '.career-ops-data');
   if (existsSync(markerFile)) {
+    let content = '';
     try {
-      const content = readFileSync(markerFile, 'utf-8').trim();
-      if (content) {
-        return resolve(__dirname, content);
-      }
+      content = readFileSync(markerFile, 'utf-8').trim();
     } catch {
       // ignore read errors
     }
+    if (content) {
+      return explicitRoot(resolve(__dirname, content), 'The .career-ops-data marker');
+    }
+  }
+  // A plugin install copy is replaced on every plugin update, so the code
+  // root can't double as the data root there.
+  if (isPluginInstallCopy(__dirname)) {
+    return pluginDefaultDataRoot();
   }
   return __dirname;
 }
+
+/**
+ * The data root under its original name, kept so existing callers and copies
+ * of this module keep working. New code calls getDataRoot().
+ */
+export const getCareerOpsRoot = getDataRoot;
 
 /**
  * True when CAREER_OPS_PROFILE names a profile. Callers that must tell "an
@@ -74,10 +218,21 @@ export function getProfilePath(rootDir) {
  */
 export function canonicalizeTrackerPath(path) {
   const absolutePath = resolve(path);
-  try {
-    return realpathSync(absolutePath);
-  } catch {
-    return absolutePath;
+  // A tracker that does not exist yet (first merge) still gets the identity it
+  // will have once created: resolve the nearest existing ancestor and keep the
+  // rest as written. Returning the lexical path here made the lock key differ
+  // before and after creation whenever an ancestor (e.g. data/) is a symlink.
+  let existing = absolutePath;
+  const missing = [];
+  for (;;) {
+    try {
+      return join(realpathSync(existing), ...missing);
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return absolutePath;
+      missing.unshift(basename(existing));
+      existing = parent;
+    }
   }
 }
 
@@ -133,6 +288,7 @@ function namesAsStoredOnWindows(path) {
 /**
  * Returns the canonical path to the tracker applications.md file for reading.
  * Priority: process.env.CAREER_OPS_TRACKER > root/data/applications.md > root/applications.md.
+ * Relative overrides are anchored to this codebase, not cwd or rootDir.
  *
  * @param {string} rootDir The career-ops data root directory
  * @returns {string} Canonical absolute path to the tracker file
@@ -147,6 +303,8 @@ export function resolveTrackerPath(rootDir) {
  * lock key, but workspace derivation uses the raw form instead (see
  * resolveWorkspaceRootFor) so a symlinked `data/` does not realpath the
  * workspace out of the repo (#3169).
+ * A relative CAREER_OPS_TRACKER is anchored to this codebase before any
+ * consumer derives a workspace or link directory from it.
  *
  * @param {string} rootDir The career-ops data root directory
  * @returns {string} Uncanonicalized tracker path
@@ -154,10 +312,32 @@ export function resolveTrackerPath(rootDir) {
 export function rawTrackerPath(rootDir) {
   const env = process.env.CAREER_OPS_TRACKER?.trim();
   return env
-    ? env
+    ? resolve(__dirname, env)
     : existsSync(join(rootDir, 'data/applications.md'))
       ? join(rootDir, 'data/applications.md')
       : join(rootDir, 'applications.md');
+}
+
+/**
+ * The default pipeline inbox, root/data/pipeline.md, whatever lane is set.
+ *
+ * @param {string} rootDir The career-ops data root directory
+ * @returns {string}
+ */
+export function defaultPipelinePath(rootDir) {
+  return join(rootDir, 'data', 'pipeline.md');
+}
+
+/**
+ * The pipeline inbox: CAREER_OPS_PIPELINE when set (a lane's own inbox, used
+ * as given, so a relative value is relative to the working directory), else
+ * the default inbox. lib/pipeline-md.mjs parses what this names.
+ *
+ * @param {string} rootDir The career-ops data root directory
+ * @returns {string}
+ */
+export function resolvePipelinePath(rootDir) {
+  return process.env.CAREER_OPS_PIPELINE?.trim() || defaultPipelinePath(rootDir);
 }
 
 /**
@@ -174,8 +354,51 @@ export function resolveTrackerPathForWrite(root) {
     // Same canonicalization as the read path (see canonicalizeTrackerPath): an
     // un-canonicalized env override derives divergent lock paths on symlinked
     // tmpdirs and breaks shared writer exclusion.
-    return canonicalizeTrackerPath(env);
+    return canonicalizeTrackerPath(resolve(__dirname, env));
   }
   return join(root, 'data/applications.md');
 }
 
+
+/**
+ * Every batch/batch-state.tsv to take report numbers from. batch-runner.sh keeps
+ * the file beside itself, in the checkout, wherever the data root is. batch/ is
+ * System Layer, and batch-tailor.mjs, reconcile-pipeline.mjs, sync-batch-input.mjs
+ * and the dashboard (#5254) all read the file there. A data root can hold a copy
+ * of its own, and the failed rows in it still name reports that must not be
+ * merged or handed out again. The runner never copies them into the checkout's
+ * file, so both are read: preferring the checkout's once it existed dropped
+ * them. In the default layout the two are one file.
+ *
+ * @param {string} rootDir The career-ops data root directory
+ * @returns {string[]} Absolute paths, the checkout's first; a reader skips one that does not exist
+ */
+export function resolveBatchStatePaths(rootDir) {
+  const checkout = join(__dirname, 'batch', 'batch-state.tsv');
+  const dataRoot = resolve(rootDir, 'batch', 'batch-state.tsv');
+  return dataRoot === checkout ? [checkout] : [checkout, dataRoot];
+}
+
+/**
+ * A relative report, CV or JD-text path, resolved the way the modes write it.
+ * The modes pass `reports/{###}-….md` and `jds/{slug}.md` relative to the data
+ * root, which is not the process's working directory when the user layer lives
+ * elsewhere (a `.career-ops-data` marker or CAREER_OPS_ROOT).
+ *
+ * A bare relative path therefore always means the data root, whether or not
+ * the file is there. Falling back to the working directory when the data root
+ * lacks the file would score a stale copy left in the checkout (say, from
+ * before the user layer moved out) instead of saying the report is missing.
+ * A path that starts with `./` or `../` names the working directory on
+ * purpose, so it resolves there. With no data root, the working directory is
+ * used, as before.
+ *
+ * @param {string} arg
+ * @param {string} root
+ * @returns {string}
+ */
+export function resolveUserPath(arg, root) {
+  if (isAbsolute(arg)) return arg;
+  if (!root || /^\.\.?(?:[\\/]|$)/.test(arg)) return join(process.cwd(), arg);
+  return join(root, arg);
+}

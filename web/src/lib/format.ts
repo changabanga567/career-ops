@@ -8,11 +8,15 @@
 // a hand-maintained copy is what drifted in #2249 and again after #2705.
 import { canonStatus } from "@/lib/status-alias.mjs";
 import { readReport } from "./report-header.mjs";
+// Block-G legitimacy tier → tone. Lives in report-sections.mjs, beside the
+// apply-line classifier, so a `node --test` unit test can assert it.
+import { legitimacyTone } from "./report-sections.mjs";
 
-export { canonStatus };
+export { canonStatus, legitimacyTone };
 
 export const CANONICAL_STATES = [
   "Evaluated",
+  "Speculative",
   "Applied",
   "Responded",
   "Assessment",
@@ -25,21 +29,25 @@ export const CANONICAL_STATES = [
 ] as const;
 
 /** Status dot colour, mirroring the Go TUI: green hired/interview/offer, sky
- *  applied/responded/assessment, red skip/rejected, gray discarded, neutral evaluated. */
+ *  applied/responded/assessment, pink speculative, red skip/rejected, gray
+ *  discarded, neutral evaluated. */
 export function statusDot(status: string): string {
   const c = canonStatus(status);
   // Hired is the terminal win — the best outcome, never a neutral gray dot.
   if (c.includes("HIRED") || c.includes("INTERVIEW") || c.includes("OFFER")) return "bg-emerald-400";
   if (c.includes("APPLIED") || c.includes("RESPONDED") || c.includes("ASSESSMENT")) return "bg-sky-400";
+  if (c.includes("SPECULATIVE")) return "bg-pink-400";
   if (c.includes("REJECTED") || c.includes("SKIP")) return "bg-red-400";
   if (c.includes("DISCARDED")) return "bg-zinc-600";
   return "bg-zinc-500"; // Evaluated / unknown
 }
 
-/** First number in a score string ("4.1/5", "B+", "3.0") → numeric, or NaN. */
+/** First number in a score string ("4.1/5", "B+", "3.0") → numeric, or NaN.
+ *  A decimal comma ("4,2/5", which the Dutch modes write) is a decimal point,
+ *  as in the core's parseScore (tracker-parse.mjs); it used to read as 4. */
 export function scoreNum(s: string): number {
-  const m = s.match(/(\d+(?:\.\d+)?)/);
-  return m ? parseFloat(m[1]) : NaN;
+  const m = s.match(/(\d+(?:[.,]\d+)?)/);
+  return m ? parseFloat(m[1].replace(",", ".")) : NaN;
 }
 
 /** Score → tone, mirroring the Go TUI thresholds (>=4.2 green, >=3.8 yellow,
@@ -57,15 +65,6 @@ export function scoreTone(score: string): "good" | "warn" | "bad" | "muted" {
   if (g === "B") return "warn";
   if (g === "C") return "muted";
   if (g === "D" || g === "E" || g === "F") return "bad";
-  return "muted";
-}
-
-/** Block-G legitimacy tier → tone. */
-export function legitimacyTone(l: string): "good" | "warn" | "bad" | "muted" {
-  const s = l.toLowerCase();
-  if (s.includes("high") || s.includes("confian") || s.includes("legit")) return "good";
-  if (s.includes("caution") || s.includes("precau") || s.includes("caut")) return "warn";
-  if (s.includes("suspic") || s.includes("sospech") || s.includes("scam") || s.includes("fake")) return "bad";
   return "muted";
 }
 

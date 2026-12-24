@@ -16,14 +16,35 @@
  *                                                         use the tailored CV to
  *                                                         verify the sent document)
  *      node keyword-match.mjs <report-file> --json        (structured JSON)
+ *      node keyword-match.mjs --url <posting-url> [--cv path] [--json]
+ *      node keyword-match.mjs --jd-text <file> [--cv path] [--json]
  *      node keyword-match.mjs --self-test                 (built-in assertions)
+ *      node keyword-match.mjs --help                      (this list, exit 0)
+ *
+ * Exactly one JD source per run: a report path, --url, or --jd-text. URL fetch
+ * uses fetchJdViaKnownApi only (no browser). Thin / unreachable / zero-skill
+ * bodies refuse to score (stderr + exit 1, no coverage on stdout).
  */
 
 import { readFileSync, existsSync, statSync  } from 'fs';
 import { join, isAbsolute, basename } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
-import { getCareerOpsRoot } from './path-resolver.mjs';
-import { extractSkills } from './skill-extract.mjs';
+import { getCareerOpsRoot, resolveUserPath } from './path-resolver.mjs';
+
+export { resolveUserPath };
+import { CANONICAL, canonicalize, extractSkills } from './skill-extract.mjs';
+import { collapseMarkdownLinks } from './verify-cv-facts.mjs';
+import { headingText, normalizePandocLine, toPlainText } from './lib/cv-markdown.mjs';
+import { NEXT_REPORT_SECTION_RE } from './lib/jd-archive-section.mjs';
+import { decodeEntities } from './providers/_html-entities.mjs';
+
+// A normal path stays readable. A space or other shell syntax is quoted so the
+// example stays one argument.
+function shellExampleArg(value) {
+  const text = String(value);
+  if (!/[\s'"$`!*?;&|()<>#{}]/.test(text)) return text;
+  return `'${text.replace(/'/g, "'\\''")}'`;
+}
 
 /**
  * Small, deliberately conservative map of interchangeable ATS surface forms.
@@ -50,7 +71,7 @@ export const SYNONYMS = [
  * @returns {string} Normalized text.
  */
 export function normalizeText(s) {
-  return String(s).toLowerCase().replace(/\s+/g, ' ').trim();
+  return String(s).toLowerCase().normalize('NFC').replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -94,10 +115,35 @@ export function variantForms(term) {
   return [...forms];
 }
 
+// Build unambiguous reverse-alias equivalence groups from skill-extract's
+// CANONICAL table so AT-least equivalent surface spellings (e.g. ".NET"<->"dotnet",
+// "C#"<->"C Sharp", "scikit-learn"<->"sklearn", "Hugging Face"<->"HuggingFace")
+// match consistently without duplicating synonym tables or pulling everyday verbs.
+// 'fine-tuning': its "fine tuning" spelling is ordinary funnel/ops prose, and
+// skill-extract only recognizes the skill in context (FINE_TUNING_PATTERN), so
+// it never expands unconditionally.
+const AMBIGUOUS_LOWER_CANONICAL = new Set(['go', 'excel', 'fine-tuning']);
+// Skills whose bare display name is an everyday word ("programmatic access to
+// the API"): their media aliases stay equivalent to each other, but the bare
+// name itself is not added as a search term.
+const BARE_NAME_EXCLUDED = new Set(['programmatic']);
+const CANONICAL_GROUPS = new Map();
+for (const [alias, canon] of Object.entries(CANONICAL)) {
+  const canonKey = normalizeText(canon);
+  if (AMBIGUOUS_LOWER_CANONICAL.has(canonKey)) continue;
+  let group = CANONICAL_GROUPS.get(canonKey);
+  if (!group) {
+    group = new Set(BARE_NAME_EXCLUDED.has(canonKey) ? [] : [canonKey]);
+    CANONICAL_GROUPS.set(canonKey, group);
+  }
+  group.add(normalizeText(alias));
+}
+
 /**
  * All surface forms to search for a keyword: its own plural variants plus the
- * variants of every member of any synonym group one of those forms belongs to,
- * so `LLMs` reaches the group that `LLM` is in.
+ * variants of every member of any synonym group or canonical skill alias group
+ * one of those forms belongs to, so `LLMs` reaches `LLM` and `scikit-learn`
+ * reaches `sklearn`.
  *
  * @param {string} keyword - JD keyword.
  * @returns {string[]} Distinct surface forms.
@@ -113,6 +159,18 @@ export function expandTerms(keyword) {
       for (const v of variantForms(member)) terms.add(v);
     }
   }
+  const canonKey = normalizeText(canonicalize(k));
+  if (canonKey === 'go') {
+    terms.add('golang');
+  } else {
+    const aliasGroup = CANONICAL_GROUPS.get(canonKey);
+    if (aliasGroup) {
+      for (const member of aliasGroup) {
+        if (member === k) continue;
+        for (const v of variantForms(member)) terms.add(v);
+      }
+    }
+  }
   return [...terms];
 }
 
@@ -124,19 +182,179 @@ export function expandTerms(keyword) {
  * @returns {number} Occurrence count.
  */
 export function keywordCount(keyword, text) {
+  const hay = normalizeText(text);
+  // Collect every match span across all surface forms, then count the spans
+  // that do not overlap: "React.js" and its variant forms hit the same text.
+  const spans = [];
+  for (const term of expandTerms(keyword)) {
+    const t = normalizeText(term);
+    if (!t) continue;
+    const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'g');
+    for (const m of hay.matchAll(re)) spans.push([m.index, m.index + m[0].length]);
+  }
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
   let total = 0;
-  for (const term of expandTerms(keyword)) total += countOccurrences(term, text);
+  let end = -1;
+  for (const [from, to] of spans) {
+    if (from >= end) { total++; end = to; }
+  }
   return total;
 }
 
+// A skill qualifier can itself be a list. Split only between skills so a
+// label such as "Measurement (oscilloscope, spectrum analyzer)" stays intact.
+function splitCvSkillTerms(text) {
+  const items = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') depth = Math.max(0, depth - 1);
+    else if (!depth && /[,;|]/.test(text[i])) {
+      items.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(text.slice(start));
+  return items;
+}
+
+// Read structure rather than delete selected HTML with filtering regexes. A
+// raw-text body ends at an appropriate end tag even when that tag has stray
+// attributes or a slash. Quotes in ordinary attributes can contain > and <.
+// This is a text extractor for local CVs, not an HTML sanitizer.
+function cvHtmlSections(html) {
+  const source = String(html || '');
+  const output = [];
+  let heading = null;
+  const emit = text => (heading ? heading.parts : output).push(text);
+  const endHeading = () => {
+    if (!heading) return;
+    output.push(`\n${'#'.repeat(heading.level)} ${heading.parts.join('').replace(/\s+/g, ' ').trim()}\n`);
+    heading = null;
+  };
+  let rawTag = null;
+  let at = 0;
+  while (at < source.length) {
+    const open = source.indexOf('<', at);
+    if (open === -1) {
+      if (!rawTag) emit(source.slice(at).replace(/\s+/g, ' '));
+      break;
+    }
+    if (!rawTag) emit(source.slice(at, open).replace(/\s+/g, ' '));
+    if (!rawTag && source.startsWith('<!--', open)) {
+      const end = /--!?>/g;
+      end.lastIndex = open + 4;
+      const match = end.exec(source);
+      at = match ? end.lastIndex : source.length;
+      continue;
+    }
+    // Only a name immediately after < or </ starts an element. In raw text,
+    // unrelated < characters must not swallow the real closing tag later.
+    const tag = /^<(\/?)([a-z][a-z0-9:-]*)(?=[\t\n\f\r />])/i.exec(source.slice(open));
+    if (!tag) {
+      if (!rawTag) emit('<');
+      at = open + 1;
+      continue;
+    }
+    const closing = Boolean(tag[1]);
+    const name = tag[2].toLowerCase();
+    if (rawTag && (!closing || name !== rawTag)) {
+      at = open + 1;
+      continue;
+    }
+    let quote = null;
+    let end = open + tag[0].length;
+    for (; end < source.length; end++) {
+      const char = source[end];
+      if (quote) {
+        if (char === quote) quote = null;
+      } else if (char === '"' || char === "'") quote = char;
+      else if (char === '>') break;
+    }
+    if (end === source.length) break;
+    at = end + 1;
+    if (rawTag) {
+      rawTag = null;
+      emit(' ');
+    } else if (!closing && (name === 'script' || name === 'style')) {
+      rawTag = name;
+      emit(' ');
+    } else if (/^h[1-6]$/.test(name)) {
+      endHeading();
+      if (!closing) heading = { level: Number(name[1]), parts: [] };
+    } else if (['br', 'p', 'li', 'div', 'ul', 'ol', 'section', 'article', 'header', 'footer', 'table', 'tr', 'td', 'th', 'dl', 'dt', 'dd', 'hr'].includes(name)) {
+      emit('\n');
+    }
+    // Inline tags contribute no separator: Post<strong>gre</strong>SQL is
+    // one word. Whitespace already present in the text is preserved.
+  }
+  endHeading();
+  return output.join('').split('\n').map(line => htmlToText(line)).join('\n');
+}
+
 /**
- * Core coverage analysis. Pure: no I/O. `thin` is a SUBSET of `present`
- * (keywords mentioned exactly once); coverage counts thin keywords as present.
+ * CV skills not named by any JD keyword. This is a review list, never a score.
+ * Read explicit Skills / Core Competencies sections, not terms inferred from
+ * experience prose. Keep the CV's spelling, including non-vocabulary skills.
+ *
+ * @param {string[]} keywords
+ * @param {string} cvText - Markdown, or HTML when options.html is true.
+ * @param {{html?: boolean}} [options]
+ * @returns {string[]}
+ */
+export function cvTermsNotInJd(keywords, cvText, { html = false } = {}) {
+  const text = html ? cvHtmlSections(cvText) : collapseMarkdownLinks(
+    String(cvText || '').replace(/<!--[\s\S]*?-->/g, ' '));
+  const terms = new Map();
+  let skillsLevel = null;
+  let fence = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = normalizePandocLine(raw).trim();
+    const marker = /^(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      const run = marker[1].trim();
+      if (!fence) fence = run;
+      else if (run[0] === fence[0] && run.length >= fence.length && !line.slice(run.length).trim()) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const headingMarker = /^(#{1,6})\s/.exec(line);
+    if (headingMarker) {
+      const level = headingMarker[1].length;
+      const heading = headingText(line, level);
+      if (/^(?:skills?|technical skills|core competencies|competencies)$/i.test(heading || '')) {
+        skillsLevel = skillsLevel === null ? level : Math.min(skillsLevel, level);
+      }
+      else if (skillsLevel !== null && level <= skillsLevel) skillsLevel = null;
+      continue;
+    }
+    if (skillsLevel === null || /^(?:[-*_]\s*){3,}$/.test(line)) continue;
+    const visible = line.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')
+      .replace(/(?<!\\)(\*\*|__)/g, '')
+      .replace(/(`+)([^`]+)\1/g, '$2')
+      .replace(/(?<![\w\\])([*_])(?=\S)(.+?\S|\S)\1(?!\w)/g, '$2');
+    const items = toPlainText(visible).replace(/^[^:]+:\s*/, '');
+    for (const item of splitCvSkillTerms(items)) {
+      const term = item.trim();
+      const key = normalizeText(term);
+      if (key && !terms.has(key)) terms.set(key, term);
+    }
+  }
+  // The review is the opposite direction from coverage: is this CV term
+  // named within any one JD keyword? Do not join distinct JD keywords.
+  return [...terms.values()].filter(term =>
+    !keywords.some(keyword => keywordCount(term, keyword) > 0));
+}
+
+/**
+ * Core coverage analysis. Pure: no I/O. One occurrence counts as present.
  *
  * @param {string[]} keywords - JD keywords (order preserved, case-insensitively de-duped).
  * @param {string} cvText - Raw CV text to scan.
  * @returns {{total:number, presentCount:number, coveragePct:number,
- *            present:string[], thin:string[], missing:string[]}}
+ *            present:string[], missing:string[]}}
  */
 export function analyzeCoverage(keywords, cvText) {
   const seen = new Set();
@@ -151,22 +369,16 @@ export function analyzeCoverage(keywords, cvText) {
   }
 
   const present = [];
-  const thin = [];
   const missing = [];
   for (const k of cleaned) {
-    const count = keywordCount(k, cvText || '');
-    if (count === 0) {
-      missing.push(k);
-    } else {
-      present.push(k);
-      if (count === 1) thin.push(k);
-    }
+    if (keywordCount(k, cvText || '') > 0) present.push(k);
+    else missing.push(k);
   }
 
   const total = cleaned.length;
   const presentCount = present.length;
   const coveragePct = total === 0 ? 0 : Math.round((presentCount / total) * 100);
-  return { total, presentCount, coveragePct, present, thin, missing };
+  return { total, presentCount, coveragePct, present, missing };
 }
 
 /**
@@ -186,6 +398,7 @@ export const KEYWORDS_HEADINGS = [
   'Keywords extracted',             // en, ar, ja — modes/oferta.md, modes/ar/fursah.md, modes/ja/kyujin.md
   'Extracted Keywords',             // en — batch/batch-prompt.md (batch workers)
   'Udtrukne nøgleord',              // da — modes/da/oferta.md
+  'Uttrukne nøkkelord',             // nb — modes/nb/stilling.md
   'Extrahierte Keywords',           // de — modes/de/angebot.md
   'Palabras clave extraídas',       // es — modes/es/oferta.md
   'Mots-cles extraits',             // fr — modes/fr/offre.md
@@ -271,6 +484,8 @@ const LIST_SEPARATOR_RE = /[,、，،]|\s·\s/;
 // Sentence-final punctuation a keyword may carry. The ASCII period was already
 // stripped; these are the marks the CJK and Devanagari lists close a phrase with.
 const TRAILING_PUNCT_RE = /[.。．।]+$/;
+const TRAILING_BACKTICKS_RE = /`+$/;
+const STARTING_BACKTICKS_RE = /^`+/;
 
 // The line a fence opened at `start` closes on, or -1 when it never closes.
 // A closer carries the same character, is AT LEAST as long as the opener, and
@@ -339,7 +554,16 @@ export function extractKeywords(reportText) {
     if (THEMATIC_BREAK_RE.test(line)) return;
     const body = line.replace(BULLET_RE, '').replace(CJK_MARKER_RE, '');
     for (const part of body.split(LIST_SEPARATOR_RE)) {
-      const kw = part.trim().replace(TRAILING_PUNCT_RE, '').trim();
+      let kw = part.trim();
+      let previous;
+      do {
+        previous = kw;
+        kw = kw
+          .replace(STARTING_BACKTICKS_RE, '')
+          .replace(TRAILING_BACKTICKS_RE, '')
+          .replace(TRAILING_PUNCT_RE, '')
+          .trim();
+      } while (kw !== previous);
       if (kw) out.push(kw);
     }
   };
@@ -359,9 +583,14 @@ export function extractKeywords(reportText) {
     // is an indented code block, whose closer is indented as well.
     const marker = FENCE_RE.exec(line);
     if (marker) {
+      if (/^`{3,}.+`{3,}$/.test(line)) {
+        collect(line);
+        continue;
+      }
+
       // The closer is looked up rather than tracked forward, so a fence the
       // report never closes cannot swallow every section after it: with no
-      // closer the opener stays an ordinary line and the section still ends at
+      // closer the opener is skipped and the section still ends at
       // the next heading, as it did before.
       const close = indexOfFenceClose(lines, i, marker[1], !FENCE_RE.test(lines[i]));
       if (close > i) {
@@ -369,6 +598,7 @@ export function extractKeywords(reportText) {
         i = close;
         continue;
       }
+      continue;
     }
 
     collect(line);
@@ -378,18 +608,27 @@ export function extractKeywords(reportText) {
 
 /**
  * The report's archived job description: the text under
- * `## Job Description (archived verbatim)` up to the next level-2 heading, or
+ * `## Job Description (archived verbatim)` up to the next report section, or
  * the `jds/` file that section points to (modes/oferta.md, JD archival).
+ *
+ * The section ends at a known report heading (NEXT_REPORT_SECTION_RE, the
+ * boundary check-jd-archive.mjs uses), not at any `## ` line: a posting pasted
+ * verbatim keeps its own `## Requirements` or `## Responsibilities` headings,
+ * and cutting there dropped every skill listed under them.
  *
  * @param {string} reportText - Full report markdown.
  * @param {string} root - Directory that holds `jds/`.
  * @returns {string} The JD text, or '' when the report has no archive.
  */
 export function archivedJdText(reportText, root) {
-  const m = /^## Job Description\b[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(String(reportText || ''));
+  const text = String(reportText || '');
+  const m = /^## Job Description\b[^\n]*\n/m.exec(text);
   if (!m) return '';
-  const section = m[1].trim();
-  if (!/^See jds\/\S+ for the full archive\b/.test(section)) return m[1];
+  const rest = text.slice(m.index + m[0].length);
+  const end = rest.search(NEXT_REPORT_SECTION_RE);
+  const body = end === -1 ? rest : rest.slice(0, end);
+  const section = body.trim();
+  if (!/^See jds\/\S+ for the full archive\b/.test(section)) return body;
   const pointer = /^See (jds\/[A-Za-z0-9][\w.-]*) for the full archive\b/.exec(section);
   if (!pointer) return '';
   const jdPath = join(root, pointer[1]);
@@ -400,41 +639,32 @@ export function archivedJdText(reportText, root) {
  * Strip HTML to plain text (zero-dependency) so a tailored CV emitted as HTML
  * (e.g. /tmp/cv-{candidate}-{company}.html from pdf mode) can be scanned as the
  * final, sent document. Removes script/style blocks, drops tags, and decodes
- * the handful of entities that appear in CV templates.
+ * character references in the remaining text.
  *
  * @param {string} html - HTML source.
  * @returns {string} Visible text.
  */
 export function htmlToText(html) {
-  return String(html || '')
+  const text = String(html || '')
     // Strip comments first so a comment can't shelter a tag from the strips below.
     .replace(/<!--[\s\S]*?-->/g, ' ')
     // Match the full opening tag (incl. attributes) before the lazy body, and
     // tolerate whitespace in the closing tag — a stricter filter CodeQL accepts.
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&#0?39;|&apos;/gi, "'")
-    .replace(/&quot;/gi, '"')
-    // Decode &amp; LAST so a nested entity like &amp;lt; resolves to the literal
-    // "&lt;" rather than being re-decoded into a "<" tag character.
-    .replace(/&amp;/gi, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/<([^>]*)(>?)/g, (tag, body, close) => (close && body ? ' ' : tag));
+  return decodeEntities(text).replace(/\s+/g, ' ').trim();
 }
 
 /**
  * Render an analyzeCoverage() result as a ready-to-paste report section.
  *
- * @param {ReturnType<typeof analyzeCoverage>} result - Coverage result.
+ * @param {ReturnType<typeof analyzeCoverage> & {cvTermsNotInJd?: string[]}} result - Coverage result.
  * @param {string} [sourceLabel] - Human label for the scanned document.
  * @returns {string} Markdown block.
  */
 export function formatCoverageMarkdown(result, sourceLabel, keywordNote) {
-  const { coveragePct, presentCount, total, present, thin, missing } = result;
+  const { coveragePct, presentCount, total, present, missing } = result;
   const out = [
     '## Keyword Coverage',
     '',
@@ -444,17 +674,352 @@ export function formatCoverageMarkdown(result, sourceLabel, keywordNote) {
   if (sourceLabel) out.push(`_Scanned: ${sourceLabel}._`, '');
   if (keywordNote) out.push(`_${keywordNote}_`, '');
   out.push(`**Present (${present.length}):** ${present.join(', ') || '—'}`, '');
-  if (thin.length) {
-    out.push(`**Thin — mentioned once, consider reinforcing (${thin.length}):** ${thin.join(', ')}`, '');
-  }
   out.push(
     `**Missing (${missing.length}):** ${missing.join(', ') || '—'}`,
+    '',
+    'Missing means the keyword was not matched by this check. Your CV may describe the skill in other words.',
     '',
     '> Diagnostic only. Add a missing keyword **only** if it reflects real ' +
       'experience — reformulated from your background, never fabricated.',
     '',
   );
+  if (Array.isArray(result.cvTermsNotInJd)) {
+    out.push(
+      '### In your CV, not named in this JD (review, keep the differentiators)',
+      '',
+      result.cvTermsNotInJd.join(', ') || 'None found in the recognized skills / competencies sections.',
+      '',
+      'Informational only. These terms do not change coverage. Keep relevant strengths even when the JD does not name them.',
+      '',
+    );
+  }
   return out.join('\n');
+}
+
+// Same caps as fetch-jd.mjs.
+const TEXT_CAP = 20_000;
+const TIMEOUT_MS = 15_000;
+
+const USAGE =
+  'Usage: node keyword-match.mjs <report-file> | --url <posting-url> | --jd-text <file> [--cv <path>] [--json]';
+
+const MIXED_SOURCES =
+  'use exactly one of <report>, --url, --jd-text';
+
+const REFUSE_BETTER_SOURCE =
+  'Provide a better link, or pass --jd-text <file> with the pasted description.';
+
+/**
+ * @typedef {{ kind: 'report', reportPath: string }
+ *   | { kind: 'url', url: string }
+ *   | { kind: 'jd-text', textPath: string }} MatchInput
+ */
+
+/**
+ * @typedef {'report' | 'archived-jd' | 'url' | 'jd-text'} KeywordSource
+ */
+
+/**
+ * @typedef {{ ok: true, text: string, title: string | null, ats: string | null }
+ *   | { ok: false, code: 'fetch-miss' | 'insufficient' | 'unavailable' | 'empty-input',
+ *       message: string, url?: string }} JdBody
+ */
+
+/**
+ * @typedef {{
+ *   input: MatchInput | null,
+ *   cvPath: string | null,
+ *   jsonMode: boolean,
+ *   selfTest: boolean,
+ * }} CliArgs
+ */
+
+/**
+ * @param {string} jdText
+ * @returns {string[]}
+ */
+export function keywordsFromJdText(jdText) {
+  return [...extractSkills(jdText)].sort();
+}
+
+/**
+ * @param {string} url
+ * @param {null | { text: string, title?: string, ats?: string }} fetchResult
+ * @param {{ code: string, error?: string } | null} [failure]
+ * @returns {JdBody}
+ */
+export function gateUrlJdResult(url, fetchResult, failure = null) {
+  if (!fetchResult) {
+    return {
+      ok: false,
+      code: 'fetch-miss',
+      url,
+      message:
+        'Could not read JD text from that link via a known ATS API. ' +
+        'Provide a direct posting URL that serves JD text, or pass --jd-text <file>.',
+    };
+  }
+  if (failure) {
+    if (failure.code === 'unavailable') {
+      return {
+        ok: false,
+        code: 'unavailable',
+        url,
+        message: `Posting looks unavailable (${failure.error}).`,
+      };
+    }
+    return {
+      ok: false,
+      code: 'insufficient',
+      url,
+      message: `JD text from ${url} is too thin to score (${failure.error}). ${REFUSE_BETTER_SOURCE}`,
+    };
+  }
+  return {
+    ok: true,
+    text: fetchResult.text,
+    title: fetchResult.title || null,
+    ats: fetchResult.ats || null,
+  };
+}
+
+/**
+ * Fetch JD body for a posting URL through the shared known-API dispatcher.
+ * Applies the same sufficiency floor as jd mode (jdFailure). Never opens a browser.
+ *
+ * @param {string} url
+ * @param {{ textCap?: number, timeoutMs?: number }} [opts]
+ * @returns {Promise<JdBody>}
+ */
+export async function resolveUrlJdBody(url, { textCap = TEXT_CAP, timeoutMs = TIMEOUT_MS } = {}) {
+  // Dynamic import: browser-extract pulls Playwright via liveness-browser.
+  const { fetchJdViaKnownApi, jdFailure } = await import('./browser-extract.mjs');
+  const result = await fetchJdViaKnownApi(url, textCap, timeoutMs);
+  const failure = result ? jdFailure(result, textCap) : null;
+  return gateUrlJdResult(url, result, failure);
+}
+
+/**
+ * Load --jd-text from a file and apply the same char floor via jdFailure.
+ *
+ * @param {string} textPath
+ * @param {{ textCap?: number }} [opts]
+ * @returns {Promise<JdBody>}
+ */
+export async function resolveJdTextFile(textPath, { textCap = TEXT_CAP } = {}) {
+  if (!existsSync(textPath) || !statSync(textPath).isFile()) {
+    return {
+      ok: false,
+      code: 'empty-input',
+      message: `JD text file not found: ${textPath}`,
+    };
+  }
+  let text;
+  try {
+    text = readFileSync(textPath, 'utf-8');
+  } catch {
+    return {
+      ok: false,
+      code: 'empty-input',
+      message: `Unable to read JD text file: ${textPath}`,
+    };
+  }
+  if (!String(text).trim()) {
+    return {
+      ok: false,
+      code: 'empty-input',
+      message: `JD text file is empty: ${textPath}`,
+    };
+  }
+  const { jdFailure } = await import('./browser-extract.mjs');
+  const synthetic = { url: textPath, text, bodyText: text, title: '' };
+  return gateUrlJdResult(textPath, synthetic, jdFailure(synthetic, textCap));
+}
+
+/**
+ * @param {string} flag
+ * @param {string[]} argv
+ * @param {number} i
+ * @returns {{ value: string, next: number }}
+ */
+function takeFlagValue(flag, argv, i) {
+  const a = argv[i];
+  const eq = a.indexOf('=');
+  if (eq !== -1) {
+    const value = a.slice(eq + 1);
+    if (!value) throw new Error(`Missing value for ${flag}`);
+    return { value, next: i };
+  }
+  const next = argv[i + 1];
+  if (!next || next.startsWith('--')) throw new Error(`Missing value for ${flag}`);
+  return { value: next, next: i + 1 };
+}
+
+/**
+ * @param {string[]} argv
+ * @returns {CliArgs}
+ */
+export function parseMatchArgs(argv) {
+  let jsonMode = false;
+  let cvPath = null;
+  let selfTest = false;
+  let reportPath = null;
+  let url = null;
+  let jdTextPath = null;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--self-test') {
+      selfTest = true;
+      continue;
+    }
+    if (a === '--json') {
+      jsonMode = true;
+      continue;
+    }
+    if (a === '--cv' || a.startsWith('--cv=')) {
+      const got = takeFlagValue('--cv', argv, i);
+      cvPath = got.value;
+      i = got.next;
+      continue;
+    }
+    if (a === '--url' || a.startsWith('--url=')) {
+      const got = takeFlagValue('--url', argv, i);
+      if (url !== null) throw new Error(MIXED_SOURCES);
+      url = got.value;
+      i = got.next;
+      continue;
+    }
+    if (a === '--jd-text' || a.startsWith('--jd-text=')) {
+      const got = takeFlagValue('--jd-text', argv, i);
+      if (jdTextPath !== null) throw new Error(MIXED_SOURCES);
+      jdTextPath = got.value;
+      i = got.next;
+      continue;
+    }
+    if (a.startsWith('--')) throw new Error(`Unknown option: ${a}`);
+    if (reportPath !== null) throw new Error(`Unexpected argument: ${a}`);
+    reportPath = a;
+  }
+
+  const sourceCount = [reportPath, url, jdTextPath].filter((v) => v != null).length;
+  if (!selfTest) {
+    if (sourceCount > 1) throw new Error(MIXED_SOURCES);
+    if (sourceCount === 0) throw new Error(USAGE);
+  }
+
+  /** @type {MatchInput | null} */
+  let input = null;
+  if (reportPath != null) input = { kind: 'report', reportPath };
+  else if (url != null) input = { kind: 'url', url };
+  else if (jdTextPath != null) input = { kind: 'jd-text', textPath: jdTextPath };
+
+  return { input, cvPath, jsonMode, selfTest };
+}
+
+/**
+ * A refusal the CLI prints and exits 1 on. It is thrown rather than followed
+ * by process.exit(1) because it can come right after the --url request, and
+ * on Windows Node 24 aborts when process.exit() runs right after a request
+ * (nodejs/node#56645, the crash in #3788): it prints a libuv assertion and
+ * exits with a crash code instead of 1. The entry point prints the message
+ * and sets process.exitCode. The refusals before any request keep
+ * process.exit().
+ */
+class KeywordMatchRefusal extends Error {}
+
+/**
+ * @param {string} sourceLabel
+ * @returns {never}
+ */
+function refuseNoSkills(sourceLabel) {
+  throw new KeywordMatchRefusal(`No known skills found in JD text from ${sourceLabel}. ${REFUSE_BETTER_SOURCE}`);
+}
+
+
+/**
+ * Resolve keywords + provenance for any MatchInput.
+ *
+ * @param {MatchInput} input
+ * @param {string} root
+ * @returns {Promise<{ keywords: string[], keywordSource: KeywordSource,
+ *                     keywordNote: string | null, sourceUrl?: string,
+ *                     reportArg?: string }>}
+ */
+export async function resolveKeywords(input, root) {
+  if (input.kind === 'url') {
+    const body = await resolveUrlJdBody(input.url);
+    if (!body.ok) throw new KeywordMatchRefusal(body.message);
+    const keywords = keywordsFromJdText(body.text);
+    if (!keywords.length) refuseNoSkills(input.url);
+    return {
+      keywords,
+      keywordSource: 'url',
+      keywordNote:
+        `Keywords: ${keywords.length} taken from the posting JD text (skill vocabulary).`,
+      sourceUrl: input.url,
+    };
+  }
+
+  if (input.kind === 'jd-text') {
+    const textPath = resolveUserPath(input.textPath, root);
+    const body = await resolveJdTextFile(textPath);
+    if (!body.ok) {
+      console.error(body.message);
+      process.exit(1);
+    }
+    const keywords = keywordsFromJdText(body.text);
+    if (!keywords.length) refuseNoSkills(textPath);
+    return {
+      keywords,
+      keywordSource: 'jd-text',
+      keywordNote:
+        `Keywords: ${keywords.length} taken from pasted JD text (skill vocabulary).`,
+    };
+  }
+
+  const reportArg = input.reportPath;
+  const reportPath = resolveUserPath(reportArg, root);
+  if (!existsSync(reportPath) || !statSync(reportPath).isFile()) {
+    console.error(`Report not found: ${reportArg} (looked for ${reportPath}).`);
+    if (!isAbsolute(reportArg) && !/^\.\.?(?:[\\/]|$)/.test(reportArg)) {
+      console.error(`A relative path is read from the data root. For a file in the current directory, pass ./${reportArg}.`);
+    }
+    console.error(`Example: node keyword-match.mjs ${shellExampleArg(join(getCareerOpsRoot(), 'reports', '001-role.md'))}`);
+    process.exit(1);
+  }
+
+  let reportText;
+  try {
+    reportText = readFileSync(reportPath, 'utf-8');
+  } catch {
+    console.error(`Unable to read report: ${reportArg}`);
+    process.exit(1);
+  }
+
+  let keywords = extractKeywords(reportText);
+  /** @type {KeywordSource} */
+  let keywordSource = 'report';
+  let keywordNote = null;
+
+  if (keywords.length === 0) {
+    keywords = keywordsFromJdText(archivedJdText(reportText, root));
+    if (keywords.length === 0) {
+      console.error(
+        'No "## Keywords extracted" block found (or it is empty), and no known skills were found under ' +
+        '"## Job Description (archived verbatim)". Add the 15-20 keyword section to the report and rerun.');
+      process.exit(1);
+    }
+    keywordSource = 'archived-jd';
+    keywordNote =
+      `Keywords: ${keywords.length} taken from the archived job description, because the report has no ` +
+      'keyword section. Only names in the skill vocabulary are found, so add the 15-20 keyword section to the report.';
+    console.error(
+      `⚠️  ${reportArg} has no "## Keywords extracted" section. Scoring ${keywords.length} skills read from the archived ` +
+      'job description instead. Tell the user, and add the keyword section to the report.');
+  }
+
+  return { keywords, keywordSource, keywordNote, reportArg };
 }
 
 /**
@@ -473,7 +1038,6 @@ function runSelfTest() {
 
   const failures = [];
   if (!r.present.includes('Python')) failures.push('exact hit (Python)');
-  if (r.thin.includes('Python')) failures.push('Python (count 2) must not be thin');
   if (!r.present.includes('Kubernetes')) failures.push('synonym k8s->Kubernetes');
   if (!r.present.includes('Machine Learning')) failures.push('case/space variant');
   if (!r.present.includes('C++')) failures.push('symbol keyword C++');
@@ -482,11 +1046,39 @@ function runSelfTest() {
   if (r.present.includes('Java')) failures.push('word boundary (Java matched JavaScript)');
   if (!r.missing.includes('Java')) failures.push('Java should be missing');
   if (!r.missing.includes('gRPC')) failures.push('gRPC should be missing');
-  if (!r.thin.includes('observability')) failures.push('observability should be thin');
+  if (!r.present.includes('observability')) failures.push('one mention of observability must count as present');
   if (r.coveragePct !== 80) failures.push(`coverage % = ${r.coveragePct} (expected 80)`);
   if (variantForms('aws').includes('aw')) failures.push('variantForms truncated acronym aws->aw');
   if (htmlToText('<style>.x{}</style><p>Python &amp; <b>gRPC</b></p>') !== 'Python & gRPC') {
     failures.push('htmlToText strip/decode');
+  }
+
+  const fromJd = keywordsFromJdText('Experience with Python and Docker required.');
+  if (!fromJd.includes('Python') || !fromJd.includes('Docker')) {
+    failures.push('keywordsFromJdText misses known skills');
+  }
+  if (JSON.stringify(fromJd) !== JSON.stringify([...fromJd].sort())) {
+    failures.push('keywordsFromJdText must sort');
+  }
+
+  const thinGate = gateUrlJdResult(
+    'https://example.com/jobs/1',
+    { text: 'x', title: '' },
+    { code: 'empty_text', error: 'extracted 1 chars of JD text (minimum 200)' },
+  );
+  if (thinGate.ok || thinGate.code !== 'insufficient') failures.push('gateUrlJdResult must refuse thin body');
+  if (!thinGate.ok && /ashby|greenhouse|lever/i.test(thinGate.message)) {
+    failures.push('gate refuse copy must stay vendor-agnostic');
+  }
+
+  const nullGate = gateUrlJdResult('https://example.com/jobs/1', null, null);
+  if (nullGate.ok || nullGate.code !== 'fetch-miss') failures.push('gateUrlJdResult must refuse null fetch');
+
+  try {
+    parseMatchArgs(['report.md', '--url', 'https://example.com/j']);
+    failures.push('parseMatchArgs must reject mixed sources');
+  } catch (err) {
+    if (!/exactly one/i.test(err?.message || '')) failures.push('parseMatchArgs mixed-source message');
   }
 
   if (failures.length) {
@@ -497,109 +1089,77 @@ function runSelfTest() {
   process.exit(0);
 }
 
-// --- CLI (guarded so importing this module never runs it) ---
-if (isMainModule(import.meta.url)) {
-  const args = process.argv.slice(2);
-
-  if (args.includes('--self-test')) {
+/**
+ * @param {CliArgs} args
+ * @returns {Promise<void>}
+ */
+async function runKeywordMatch(args) {
+  if (args.selfTest) {
     runSelfTest();
-  } else {
-    let jsonMode = false;
-    let cvArg = null;
-    let reportArg = null;
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-
-      if (a === '--json') {
-        jsonMode = true;
-      } 
-      else if (a === '--cv') {
-        const next = args[i + 1];
-
-        if (!next || next.startsWith('--')) {
-          console.error('Missing value for --cv');
-          process.exit(1);
-        }
-
-        cvArg = next;
-        i++;
-      } 
-      else if (a.startsWith('--')) {
-        console.error(`Unknown option: ${a}`);
-        process.exit(1);
-      }
-      else if (reportArg === null) {
-        reportArg = a;
-      }
-      else {
-        console.error(`Unexpected argument: ${a}`);
-        process.exit(1);
-      }
-    }
-
-    if (!reportArg) {
-      console.error('Usage: node keyword-match.mjs <report-file> [--cv <path>] [--json]');
-      process.exit(1);
-    }
-
-    const reportPath = isAbsolute(reportArg) ? reportArg : join(process.cwd(), reportArg);
-
-    if (!existsSync(reportPath) || !statSync(reportPath).isFile()) {
-      console.error(`Report not found: ${reportArg}`);
-      process.exit(1);
-    }
-
-    let reportText;
-    try {
-      reportText = readFileSync(reportPath, 'utf-8');
-    } catch {
-      console.error(`Unable to read report: ${reportArg}`);
-      process.exit(1);
-    }
-
-    let keywords = extractKeywords(reportText);
-    let keywordSource = 'report';
-    let keywordNote = null;
-
-    if (keywords.length === 0) {
-      keywords = [...extractSkills(archivedJdText(reportText, getCareerOpsRoot()))].sort();
-      if (keywords.length === 0) {
-        console.error(
-          'No "## Keywords extracted" block found (or it is empty), and no known skills were found under ' +
-          '"## Job Description (archived verbatim)". Add the 15-20 keyword section to the report and rerun.');
-        process.exit(1);
-      }
-      keywordSource = 'archived-jd';
-      keywordNote =
-        `Keywords: ${keywords.length} taken from the archived job description, because the report has no ` +
-        'keyword section. Only names in the skill vocabulary are found, so add the 15-20 keyword section to the report.';
-      console.error(
-        `⚠️  ${reportArg} has no "## Keywords extracted" section. Scoring ${keywords.length} skills read from the archived ` +
-        'job description instead. Tell the user, and add the keyword section to the report.');
-    }
-
-    const cvPath = cvArg
-      ? (isAbsolute(cvArg) ? cvArg : join(process.cwd(), cvArg))
-      : join(getCareerOpsRoot(), 'cv.md');
-
-    if (!existsSync(cvPath) || !statSync(cvPath).isFile()) {
-      console.error(`CV not found: ${cvPath}. Pass --cv <path> to point at your CV.`);
-      process.exit(1);
-    }
-
-    let rawCv;
-    try {
-      rawCv = readFileSync(cvPath, 'utf-8');
-    } catch {
-      console.error(`Unable to read CV: ${cvPath}`);
-      process.exit(1);
-    }
-    const cvText = /\.html?$/i.test(cvPath) ? htmlToText(rawCv) : rawCv;
-    const sourceLabel = cvArg ? basename(cvPath) : 'cv.md (base CV, before per-role tailoring)';
-
-    const result = analyzeCoverage(keywords, cvText);
-    console.log(jsonMode
-      ? JSON.stringify({ ...result, keywordSource }, null, 2)
-      : formatCoverageMarkdown(result, sourceLabel, keywordNote));
+    return;
   }
+  if (!args.input) {
+    console.error(USAGE);
+    process.exit(1);
+  }
+
+  const resolved = await resolveKeywords(args.input, getCareerOpsRoot());
+  const { keywords, keywordSource, keywordNote, sourceUrl } = resolved;
+
+  const cvArg = args.cvPath;
+  const cvPath = cvArg
+    ? resolveUserPath(cvArg, getCareerOpsRoot())
+    : join(getCareerOpsRoot(), 'cv.md');
+
+  // Thrown, not process.exit(1): with --url this runs after the request.
+  if (!existsSync(cvPath) || !statSync(cvPath).isFile()) {
+    throw new KeywordMatchRefusal(`CV not found: ${cvPath}. Pass --cv <path> to point at your CV.`);
+  }
+
+  let rawCv;
+  try {
+    rawCv = readFileSync(cvPath, 'utf-8');
+  } catch {
+    throw new KeywordMatchRefusal(`Unable to read CV: ${cvPath}`);
+  }
+  // The words a reader sees. htmlToText() already drops an HTML CV's hrefs; a
+  // markdown CV kept its link targets, so "[modules](https://…/terraform-modules)"
+  // counted Terraform as present in cv.md and missing in the same CV as HTML.
+  const cvText = /\.html?$/i.test(cvPath) ? htmlToText(rawCv) : collapseMarkdownLinks(rawCv);
+  const sourceLabel = cvArg ? basename(cvPath) : 'cv.md (base CV, before per-role tailoring)';
+
+  const result = {
+    ...analyzeCoverage(keywords, cvText),
+    cvTermsNotInJd: cvTermsNotInJd(keywords, rawCv, { html: /\.html?$/i.test(cvPath) }),
+  };
+  const payload = {
+    ...result,
+    keywordSource,
+    ...(sourceUrl ? { sourceUrl } : {}),
+  };
+  console.log(args.jsonMode
+    ? JSON.stringify(payload, null, 2)
+    : formatCoverageMarkdown(result, sourceLabel, keywordNote));
+}
+
+if (isMainModule(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  let args;
+  try {
+    args = parseMatchArgs(argv);
+  } catch (err) {
+    console.error(err?.message || err);
+    process.exit(1);
+  }
+  runKeywordMatch(args).catch((err) => {
+    console.error(err instanceof KeywordMatchRefusal
+      ? err.message
+      : `keyword-match: unexpected error — ${err?.message || err}`);
+    // process.exitCode, not process.exit(1), for the reason given at KeywordMatchRefusal.
+    process.exitCode = 1;
+  });
 }

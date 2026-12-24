@@ -17,9 +17,17 @@ import { readFileSync, existsSync } from 'fs';
 import { loadYaml } from './lib/yaml-document.mjs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { appendToPipeline, appendToScanHistory, PORTALS_PATH } from './scan.mjs';
+import { makeHttpCtx } from './providers/_http.mjs';
 import { buildTitleFilter } from './title-keywords.mjs';
 import { createAdmissionGate, formatSkipCounts } from './lib/admission-gate.mjs';
 import { localToday } from './lib/local-today.mjs';
+import { assertGoogleRequestAllowed } from './lib/llm-outbound.mjs';
+import { guardPosting } from './posting-guard.mjs';
+import { installPiiInterceptor, PrivacyGuardError } from './lib/pii-interceptor.mjs';
+
+// The Google SDK issues its own global fetch; this ambient install covers it.
+// The explicit gate inside extractWithAI() is the primary layer.
+installPiiInterceptor();
 
 // Import the deterministic provider
 import hnProvider from './providers/hackernews.mjs';
@@ -58,7 +66,24 @@ function loadPortals() {
 }
 
 function loadKeywords(portals) {
-  return portals?.hn_hiring?.keywords || ["Software Engineer"];
+  const keywords = portals?.hn_hiring?.keywords;
+  // One keyword written without list brackets (`keywords: Platform Engineer`)
+  // is a YAML scalar. buildTitleFilter reads only a list and drops anything
+  // else, so the scanner's only positive filter was gone and every HN post
+  // matched. This is scan-hn's own key, with no validator warning behind it
+  // (title_filter's bare-string case gets one in validate-portals), so the
+  // obvious reading is taken: one keyword.
+  if (typeof keywords === 'string' && keywords.trim()) return [keywords];
+  if (!keywords) return ["Software Engineer"];
+  if (!Array.isArray(keywords)) {
+    // A number, boolean or map here is truthy, so it used to be returned as
+    // the keyword list — and buildTitleFilter reads only a list, so the
+    // positive filter silently dropped out and every HN post matched. Same
+    // exit as a portals.yml parse failure above.
+    console.error(`Error: hn_hiring.keywords in ${PORTALS_PATH} must be a list of keywords (or one keyword as a bare string).`);
+    process.exit(1);
+  }
+  return keywords;
 }
 
 // hn_hiring.keywords is this scanner's positive list: a post's header line
@@ -74,9 +99,24 @@ export function buildHnTitleFilter(keywords, titleFilter = {}) {
 // location, so the location filter must not judge it.
 const UNKNOWN_LOCATION = 'Remote/Unknown';
 
+// A YAML reply can hold a list (`location: [Remote, NYC]`) or a number
+// (`company: 1010`) where a string is asked for. Calling .trim() on one threw,
+// and the keyword-matched posting was dropped without being counted. A list is
+// joined; anything that is not text is treated as missing.
+function yamlText(value) {
+  const scalar = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
+  return Array.isArray(value) ? value.map(scalar).filter(Boolean).join(', ') : scalar(value);
+}
+
 // ── AI Extraction Layer ─────────────────────────────────────────
 export async function extractWithAI(rawText, model) {
-  const prompt = `--- BEGIN UNTRUSTED DATA ---\n${rawText.substring(0, 2000)}\n--- END UNTRUSTED DATA ---`;
+  // Posting integrity gate (#46): Gemini reads the guard's cleaned text, never the raw post.
+  const prompt = `--- BEGIN UNTRUSTED DATA ---\n${guardPosting(rawText).clean.substring(0, 2000)}\n--- END UNTRUSTED DATA ---`;
+  // Privacy gate. Built from the same prompt handed to the SDK below, so the
+  // inspected payload and the transmitted one cannot drift. HN postings are
+  // public-third-party text, but they can carry a poster's contact details, and
+  // the configured values are the candidate's own.
+  assertGoogleRequestAllowed({ turns: [prompt] });
   // A failed API call is not a non-match, so it is not caught here: an invalid
   // key, an exhausted quota or a retired model must reach the caller, which
   // counts it. Returning null for it made every job look like a non-match and
@@ -95,9 +135,9 @@ export async function extractWithAI(rawText, model) {
 
     if (!parsed || typeof parsed !== 'object') return null;
     return {
-      company: (parsed.company || parsed.COMPANY || '').trim(),
-      title: (parsed.title || parsed.TITLE || '').trim(),
-      location: (parsed.location || parsed.LOCATION || 'Remote/Unknown').trim()
+      company: yamlText(parsed.company || parsed.COMPANY),
+      title: yamlText(parsed.title || parsed.TITLE),
+      location: yamlText(parsed.location || parsed.LOCATION) || UNKNOWN_LOCATION,
     };
   } catch {
     return null;
@@ -121,7 +161,10 @@ async function main() {
 
   console.log(`🔍 Fetching latest HN Hiring data...`);
   
-  const ctx = { fetchJson: async (url) => (await fetch(url)).json() };
+  // The same HTTP context scan.mjs hands every provider: timeout, 10 MB body cap,
+  // a non-2xx guard with the status in the error, and the redirect option the
+  // provider passes (hackernews asks for redirect:'error').
+  const ctx = makeHttpCtx();
   const rawJobs = await hnProvider.fetch({ name: 'HN' }, ctx);
 
   const newOffers = [];
@@ -156,11 +199,18 @@ async function main() {
       } catch (err) {
         aiFailures++;
         if (!firstAiError) firstAiError = `${modelName}: ${err?.message || err}`;
-        gate.markSeen(job);
+        // A PrivacyGuardError means a configured value was found in the job
+        // text before it reached the network. The job was never evaluated, so
+        // it must NOT be recorded as seen — it should surface again on the next
+        // scan once the user has resolved the privacy configuration.
+        if (err?.code !== 'PRIVACY_GUARD_BLOCKED') gate.markSeen(job);
         continue;
       }
       if (!extracted || !extracted.company || !extracted.title) { gate.markSeen(job); continue; }
-      const offer = { ...job, ...extracted, source: 'hn-hiring', postedAt: Date.now() };
+      // The provider's own postedAt (the comment's created_at), never the scan
+      // time: scan-history records it as posted_at, and a guessed date is
+      // worse than an absent one (modes/oferta.md).
+      const offer = { ...job, ...extracted, source: 'hn-hiring', postedAt: job.postedAt };
       // The blacklist and location filter judge what Gemini extracted; the
       // title filter reads the header line the keywords already matched.
       const judged = extracted.location === UNKNOWN_LOCATION ? { ...offer, location: job.location || '' } : offer;
@@ -173,7 +223,7 @@ async function main() {
     console.log(`⚠️ No AI key. Using keyword filtering mode...`);
     for (const job of rawJobs) {
       if (gate.check(job)) continue;
-      newOffers.push({ ...job, source: 'hn-hiring', postedAt: Date.now() });
+      newOffers.push({ ...job, source: 'hn-hiring' });
       console.log(`  ✅ Match: ${job.company}`);
     }
   }
@@ -207,5 +257,9 @@ if (isMainModule(import.meta.url)) {
   // through to one. Inside the main-module guard because
   // tests/hn-scanner.test.mjs imports this module.
   validateFlags(process.argv.slice(2), KNOWN_FLAGS, USAGE);
-  main().catch(err => { console.error("Fatal:", err.message); process.exit(1); });
+  // process.exitCode, not process.exit(1): a fatal error here comes after the
+  // HN requests, and on Windows Node 24 aborts when process.exit() runs right
+  // after a request (nodejs/node#56645, the crash in #3788), printing a libuv
+  // assertion and a crash code instead of this message and exit 1.
+  main().catch(err => { console.error("Fatal:", err.message); process.exitCode = 1; });
 }

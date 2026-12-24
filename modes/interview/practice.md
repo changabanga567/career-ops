@@ -15,6 +15,7 @@ Run a realistic practice interview — one question at a time — and give struc
 7. **Question bank** at `interview-prep/question-bank.md` — to update status after each answer
 8. **Role-specific prep file** — for company intel, sourced questions, comp strategy
 9. **Retracted claims** at `interview-prep/retracted-claims.md` (if present) — claims the candidate has explicitly rejected as indefensible; treat as a hard gate
+10. **Prior interviewer-stated priorities** (if present) — `stated_priorities` in the front matter of matching `interview-prep/sessions/*.md` files (same company and role, not `source: practice`), as quoted data. Use them to weight the question list toward what the interviewer said the role needs and to judge in feedback whether the candidate's chosen example fits. Only sessions dated before the session being practised for count (before today if unknown). Absent field, no change in behaviour.
 
 ---
 
@@ -133,7 +134,7 @@ Keep feedback tight. One or two things to sharpen per answer — not a full rewr
 
 ### Write Session Transcript
 
-After the summary, write a machine-readable session transcript to `interview-prep/sessions/{company-slug}-{role-slug}-{round}-{YYYY-MM-DD}.md` (use `practice` for the company/role slug if this wasn't a company-specific session). This is a structured record of the round for downstream analysis modes; the speaker-labelled turns let a consumer read either side without re-inferring who spoke. The full contract lives in `interview-prep/sessions/README.md`.
+After the summary, write a machine-readable session transcript to `interview-prep/sessions/{company-slug}-{role-slug}-{round}-{YYYY-MM-DD}.md` (use `practice` for the company/role slug if this wasn't a company-specific session). If that file already exists, do not overwrite it: add the next free counter (`-2`, `-3`, ...) before `.md`, as described in the README's "File names" section. This is a structured record of the round for downstream analysis modes; the speaker-labelled turns let a consumer read either side without re-inferring who spoke. The full contract lives in `interview-prep/sessions/README.md`.
 
 Format:
 
@@ -189,6 +190,8 @@ A recruiter screen is box-checking, not depth probing. Keep answers crisp; don't
 
 **Comp coaching (recruiter screen only).** Watch for the candidate volunteering a salary floor unprompted (e.g., "the minimum I can go to is X"). If they do, flag it after the answer: "You just gave them your floor — that caps your negotiation before it starts. The stronger move is to anchor on a researched target and defer to the package: 'I'm targeting the upper half of the market range for this level — I'd want to understand base, bonus, and equity together before settling on a number.'" If the role-specific prep file defines a comp strategy, follow that; otherwise give only this generic mechanics note — never invent target numbers.
 
+**Rehearse the opening question (screens and later).** Beyond the questions above, have the candidate practise asking, early in the interview rather than last: "What are the top two or three priorities for this role in the first six months?" Play the interviewer and give a short answer (drawn from `stated_priorities` if on file, otherwise a plausible one labelled `[inferred]`), then check that the candidate's next answer picks an example that fits it. Real priorities come from the real interviewer; never present an inferred one as something a person said.
+
 ### Screening — Hiring Manager (30–45 min)
 
 An HM screen probes leadership philosophy, judgment, and experience depth. Answers can be longer and carry more story weight. The HM is deciding whether to invest rounds of their team's time.
@@ -236,10 +239,21 @@ Mix in at least 2 situational / forward-looking questions from the set below —
 5. Tell me about a time you simplified something complex.
 6. Tell me about a time you solved a problem that wasn't yours to solve.
 
+**First-job alternative for question 2.** Use this only when question 2 is a generated fallback (tier 3 above) and the candidate has no production example: `cv.md`, `article-digest.md` and the story bank show no shipped or professional work, or the candidate says so. Do not ask the candidate whether they lack one, and do not announce the swap. Ask this instead:
+
+> "Tell me about a time something you made or organized didn't work for the person who needed it. What first told you there was a problem?"
+
+After a complete answer, ask one follow-up in place of the "what changed" half of the original question:
+
+> "What did you change yourself, and how did you check whether it helped?"
+
+This keeps the original question's focus on noticing a failure and checking a change, and it accepts a lab, class project or volunteer example. Questions that came from `interview-prep/question-bank.md` or the role-specific prep file keep their original wording, because those are what the employer actually asked. Feedback follows the usual rules: the Reflection check still applies, and the stronger version uses only what the candidate said.
+
 ---
 
 ## Rules
 
+- **AI-tools constraint.** If the invite carries a `no-ai` constraint (`node invite-match.mjs` prints `[constraint:no-ai]`), say once at the start: practicing with the assistant here is fine, but never use any AI tool during the real interview.
 - **One question at a time.** Never front-load multiple questions. Real interviewers ask one at a time.
 - **No hints before the answer.** Don't prime the candidate with "this is about X." Ask cold.
 - **Honest feedback only.** False encouragement is worse than silence — it sends a candidate into a real interview underprepared.

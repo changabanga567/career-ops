@@ -40,3 +40,20 @@ test('status confirmation history is inert and never upgrades failed or in-fligh
     assert.deepEqual(cleanMessages(clean), clean, 'repeated cleaning cannot revive controls');
   }
 });
+
+test('a failed profile or scan-target confirmation is saved as an inert failed note', () => {
+  const clean = cleanMessages([{ role: 'assistant', parts: [{ type: 'confirm', cid: 'c2', summary: 'Save your profile?', state: 'failed', message: 'Your profile was NOT saved: write failed.' }] }]);
+  assert.deepEqual(clean[0].parts, [{ type: 'note', text: 'Save your profile? (failed: Your profile was NOT saved: write failed)' }]);
+  assert.deepEqual(cleanMessages(clean), clean);
+});
+
+test('a profile or scan-target confirmation still saving is saved as unconfirmed, never done', () => {
+  const clean = cleanMessages([{ role: 'assistant', parts: [{ type: 'confirm', cid: 'c3', summary: 'Set your scan targets to: Engineer?', state: 'saving' }] }]);
+  assert.deepEqual(clean[0].parts, [{ type: 'note', text: 'Set your scan targets to: Engineer? (unconfirmed: the write had not finished)' }]);
+  assert.doesNotMatch(clean[0].parts[0].text, /\(done\)/);
+});
+
+test('a confirmed batch that launched no workers remains not started in history', () => {
+  const clean = cleanMessages([{ role: 'assistant', parts: [{ type: 'confirm', cid: 'c4', summary: 'Evaluate 2 Fixture Co postings?', state: 'not-started' }] }]);
+  assert.deepEqual(clean[0].parts, [{ type: 'note', text: 'Evaluate 2 Fixture Co postings? (not started)' }]);
+});

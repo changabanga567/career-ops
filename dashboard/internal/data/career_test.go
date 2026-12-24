@@ -2,40 +2,17 @@ package data
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestTrackerLockDirMatchesNodeProtocol(t *testing.T) {
-	t.Setenv("CAREER_OPS_TRACKER_LOCK", "")
-	_, trackerPath := writeTracker(t, insertedColumnTracker)
-	canonicalTracker, err := filepath.EvalSymlinks(trackerPath)
-	if err != nil {
-		t.Fatalf("canonical tracker: %v", err)
-	}
-	canonicalTemp, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		t.Fatalf("canonical temp dir: %v", err)
-	}
-	sum := sha256.Sum256([]byte(canonicalTracker))
-	want := filepath.Join(canonicalTemp, fmt.Sprintf("career-ops-merge-tracker-%x.lock", sum[:8]))
-
-	got, err := trackerLockDirFor(trackerPath)
-	if err != nil {
-		t.Fatalf("trackerLockDirFor: %v", err)
-	}
-	if got != want {
-		t.Fatalf("lock dir = %q, want Node-compatible %q", got, want)
-	}
-}
 
 func TestUpdateApplicationStatusWaitsForSharedLock(t *testing.T) {
 	t.Setenv("CAREER_OPS_TRACKER_LOCK", "")
@@ -45,14 +22,7 @@ func TestUpdateApplicationStatusWaitsForSharedLock(t *testing.T) {
 		t.Fatalf("expected 1 application, got %d", len(apps))
 	}
 
-	lock, err := acquireTrackerLock(trackerPath, trackerLockOptions{
-		timeout: 2 * time.Second,
-		retry:   10 * time.Millisecond,
-		stale:   time.Minute,
-	})
-	if err != nil {
-		t.Fatalf("acquire first lock: %v", err)
-	}
+	lock := holdNodeTrackerLock(t, trackerPath)
 	done := make(chan error, 1)
 	go func() {
 		done <- UpdateApplicationStatus(tempDir, apps[0], "Interview")
@@ -76,13 +46,9 @@ func TestUpdateApplicationStatusWaitsForSharedLock(t *testing.T) {
 		lock.release()
 		t.Fatalf("simulate concurrent tracker update: %v", err)
 	}
-	// CHECKED, not discarded. release() can return an error without removing
-	// the directory and without marking itself released — os.RemoveAll on a
-	// lock dir whose owner.json still has an open handle fails on Windows where
-	// it succeeds on POSIX. Ignoring it left the lock in place, so the waiter
-	// below blocked for its whole timeout and the test reported "did not resume
-	// after lock release": the message blamed the resume, and the actual cause
-	// had been thrown away.
+	// CHECKED, not discarded: a release that failed leaves the lock in place,
+	// and the waiter below would then time out with a message that blames the
+	// resume instead of the release.
 	if err := lock.release(); err != nil {
 		t.Fatalf("release first lock: %v", err)
 	}
@@ -257,6 +223,20 @@ func TestParseApplicationsResolvesTrackerRelativeReportLinks(t *testing.T) {
 	}
 }
 
+func TestNormalizeStatusSpeculative(t *testing.T) {
+	cases := map[string]string{
+		"Speculative": "speculative",
+		"speculative": "speculative",
+		"gambit":      "speculative",
+		"spec":        "speculative",
+	}
+	for in, want := range cases {
+		if got := NormalizeStatus(in); got != want {
+			t.Fatalf("NormalizeStatus(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // A report named with parentheses must resolve whole: a `[^)]+` link regex
 // cut `001-acme-(berlin)-….md` at the first `)` (career-ops-hq/career-ops#5482).
 func TestParseApplicationsKeepsParenthesesInReportLink(t *testing.T) {
@@ -291,6 +271,41 @@ func TestParseApplicationsKeepsParenthesesInReportLink(t *testing.T) {
 	}
 	if want := filepath.Join("reports", report); apps[0].ReportPath != want {
 		t.Fatalf("expected report path %q, got %q", want, apps[0].ReportPath)
+	}
+}
+
+// A report link is a tracker cell, not a trusted path: `..` must not let it
+// resolve to a file outside the data root. Every consumer joins ReportPath
+// against careerOpsPath and reads it, and the same package already rejects
+// crafted tracker rows on the PDF path (isSafeRepoRelativePath, pdf.go).
+func TestParseApplicationsRejectsReportPathEscape(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("failed to create data dir: %v", err)
+	}
+	// The file the escaping link would reach.
+	secret := filepath.Join(base, "secret.md")
+	if err := os.WriteFile(secret, []byte("# Not a report\n"), 0o644); err != nil {
+		t.Fatalf("failed to write file outside the data root: %v", err)
+	}
+	applications := `# Applications Tracker
+
+| # | Date | Company | Role | Score | Status | PDF | Report | Notes |
+|---|------|---------|------|-------|--------|-----|--------|-------|
+| 1 | 2026-11-15 | Acme | Engineer | 4.0/5 | Evaluated | ❌ | [1](../../secret.md) | escaping link |
+`
+	if err := os.WriteFile(filepath.Join(dataDir, "applications.md"), []byte(applications), 0o644); err != nil {
+		t.Fatalf("failed to write applications tracker: %v", err)
+	}
+
+	apps := mustParseApplications(t, root)
+	if len(apps) != 1 {
+		t.Fatalf("expected 1 parsed application, got %d", len(apps))
+	}
+	if got := apps[0].ReportPath; got != "" {
+		t.Fatalf("a report link that escapes the data root must not resolve, got %q", got)
 	}
 }
 
@@ -409,6 +424,94 @@ func TestParseApplicationsUsesTrackerURLBeforeLegacyEnrichment(t *testing.T) {
 	}
 	if got := apps[2].JobURL; got != "https://jobs.example.com/legacy" {
 		t.Errorf("legacy JobURL = %q, want report URL fallback", got)
+	}
+}
+
+// The width a row must have comes from the header, as parseTrackerRow in
+// tracker-parse.mjs derives it, not from a fixed 8. Fixed, it dropped every row
+// of a narrower tracker without an error, and read a row that is missing an
+// interior cell with every later column shifted one to the left.
+func TestParseApplicationsRowWidthFollowsTheHeader(t *testing.T) {
+	narrow, _ := writeTracker(t, `# Applications Tracker
+
+| # | Date | Company | Role | Score | Status | Report |
+|---|---|---|---|---|---|---|
+| 1 | 2026-08-28 | Acme | Platform Engineer | 4.0/5 | Applied | — |
+| 2 | 2026-08-29 | Globex | Data Engineer | 4.2/5 | Evaluated | — |
+`)
+	apps := mustParseApplications(t, narrow)
+	if len(apps) != 2 {
+		t.Fatalf("7-column tracker parsed %d rows, want 2", len(apps))
+	}
+	if apps[0].Status != "Applied" || apps[1].Company != "Globex" {
+		t.Errorf("7-column tracker read as %q/%q, want Applied/Globex", apps[0].Status, apps[1].Company)
+	}
+
+	// The second row lost its Score cell: read anyway, its status would be ❌.
+	wide, _ := writeTracker(t, `# Applications Tracker
+
+| # | Date | Company | Role | Score | Status | PDF | Report | Notes | URL |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2026-08-28 | Acme | Platform Engineer | 4.0/5 | Applied | ❌ | — | ok | https://jobs.example.com/1 |
+| 2 | 2026-08-29 | Globex | Data Engineer | Evaluated | ❌ | — | missing score | https://jobs.example.com/2 |
+`)
+	apps = mustParseApplications(t, wide)
+	if len(apps) != 1 || apps[0].Company != "Acme" {
+		t.Fatalf("a row missing an interior cell must be skipped, got %d rows: %+v", len(apps), apps)
+	}
+
+	// The second row's Notes cell is empty and flush against the closing pipe.
+	// That row is complete, and Node reads it: a guard counting a cell short
+	// would lose it.
+	flush, _ := writeTracker(t, `# Applications Tracker
+
+| # | Date | Company | Role | Score | Status | PDF | Report | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2026-08-28 | Acme | Platform Engineer | 4.0/5 | Applied | ❌ | — | ok |
+| 2 | 2026-08-29 | Globex | Data Engineer | 4.2/5 | Evaluated | ❌ | — ||
+`)
+	apps = mustParseApplications(t, flush)
+	if len(apps) != 2 || apps[1].Company != "Globex" || apps[1].Status != "Evaluated" {
+		t.Fatalf("a row with an empty last cell must be kept, got %d rows: %+v", len(apps), apps)
+	}
+}
+
+// A URL cell that names no posting is not a JobURL: the "—" empty-cell marker
+// a hand-added row carries, "N/A", or a local:jds/ pointer. Kept as one, it
+// switched off every enrichment tier, since each runs only for an empty
+// JobURL, so the report's own **URL:** header was never read. And the
+// pipeline's open action handed "—" to the platform opener.
+func TestParseApplicationsTreatsPlaceholderURLCellsAsAbsent(t *testing.T) {
+	tempDir, _ := writeTracker(t, `# Applications Tracker
+
+| # | Date | Company | Role | Score | Status | PDF | Report | Notes | URL |
+|---|------|---------|------|-------|--------|-----|--------|-------|-----|
+| 1 | 2026-08-28 | Acme | Platform Engineer | 4.0/5 | Evaluated | — | [1](../reports/001-acme.md) | dash cell | — |
+| 2 | 2026-08-28 | Globex | Data Engineer | 4.2/5 | Evaluated | — | [2](../reports/002-globex.md) | n/a cell | N/A |
+| 3 | 2026-08-28 | Initech | Analyst | 3.9/5 | Evaluated | — | — | local pointer | local:jds/initech-analyst.md |
+`)
+
+	reportsDir := filepath.Join(tempDir, "reports")
+	if err := os.MkdirAll(reportsDir, 0o755); err != nil {
+		t.Fatalf("mkdir reports: %v", err)
+	}
+	for name, url := range map[string]string{
+		"001-acme.md":   "https://jobs.example.com/acme",
+		"002-globex.md": "https://jobs.example.com/globex",
+	} {
+		if err := os.WriteFile(filepath.Join(reportsDir, name), []byte("**URL:** "+url+"\n"), 0o644); err != nil {
+			t.Fatalf("write report %s: %v", name, err)
+		}
+	}
+
+	apps := mustParseApplications(t, tempDir)
+	if len(apps) != 3 {
+		t.Fatalf("expected 3 applications, got %d", len(apps))
+	}
+	for i, want := range []string{"https://jobs.example.com/acme", "https://jobs.example.com/globex", ""} {
+		if got := apps[i].JobURL; got != want {
+			t.Errorf("row %d (%s) JobURL = %q, want %q", i+1, apps[i].Company, got, want)
+		}
 	}
 }
 
@@ -601,11 +704,19 @@ func TestNormalizeStatus(t *testing.T) {
 	}
 }
 
-// Regression: when an external writer (set-status.mjs, merge-tracker.mjs,
-// another session) changes a row's status while the dashboard is open, the
-// in-memory "old" status no longer matches the file. The update must still
-// land in the Status column — identified via the header — rather than
-// silently no-opping.
+func TestStatusPrioritySpeculativeBeatsTerminal(t *testing.T) {
+	if StatusPriority("Speculative") >= StatusPriority("skip") {
+		t.Fatalf("Speculative should sort ahead of skip/rejected/discarded")
+	}
+}
+
+// When an external writer (set-status.mjs, merge-tracker.mjs, another session)
+// changes a row's status while the dashboard is open, the in-memory "old"
+// status no longer matches the file. That write is now refused: the picker's
+// consent belongs to the application it displayed, not to a row number another
+// session has moved on. The original regression this test guarded — the update
+// silently no-opping instead of landing in the Status column, which is
+// identified via the header — is still checked, after a reload.
 func TestUpdateApplicationStatusWithStaleInMemoryStatus(t *testing.T) {
 	tempDir := t.TempDir()
 	dataDir := filepath.Join(tempDir, "data")
@@ -630,14 +741,25 @@ func TestUpdateApplicationStatusWithStaleInMemoryStatus(t *testing.T) {
 	}
 
 	// Simulate an external writer changing the status on disk after parse.
-	stale := strings.Replace(applications, "| Evaluated |", "| Applied |", 1)
-	if err := os.WriteFile(path, []byte(stale), 0o644); err != nil {
+	external := strings.Replace(applications, "| Evaluated |", "| Applied |", 1)
+	if err := os.WriteFile(path, []byte(external), 0o644); err != nil {
 		t.Fatalf("rewrite tracker: %v", err)
 	}
 
-	// apps[0].Status is still "Evaluated" (stale) — the update must still work.
-	if err := UpdateApplicationStatus(tempDir, apps[0], "Interview"); err != nil {
-		t.Fatalf("UpdateApplicationStatus with stale status: %v", err)
+	// apps[0].Status is still "Evaluated" (stale) — refused, and the file is
+	// left exactly as the external writer left it.
+	stale := UpdateApplicationStatus(tempDir, apps[0], "Interview")
+	if stale == nil || !strings.Contains(stale.Error(), "reloaded, pick the status again") {
+		t.Fatalf("a stale displayed status must be refused, got %v", stale)
+	}
+	if out, err := os.ReadFile(path); err != nil || string(out) != external {
+		t.Fatalf("refused write changed the tracker: %v, %s", err, out)
+	}
+
+	// Reload and retry: the update lands in the Status column, never a no-op.
+	reloaded := mustParseApplications(t, tempDir)
+	if err := UpdateApplicationStatus(tempDir, reloaded[0], "Interview"); err != nil {
+		t.Fatalf("UpdateApplicationStatus after a reload: %v", err)
 	}
 
 	out, err := os.ReadFile(path)
@@ -816,6 +938,53 @@ func TestExtractCellURLMatchesNodeReader(t *testing.T) {
 	}
 }
 
+// One table, two readers: test-fixtures/tracker-row-split-parity.json is
+// asserted here against splitTrackerRow and in
+// tests/tracker-row-split-parity.test.mjs against Node's splitTrackerCells. A
+// tab only marks a legacy tab-delimited row when the line has at most two
+// pipes; in a pipe table it is note text that set-status.mjs --note keeps
+// verbatim. Splitting such a row on tabs left fewer than eight fields, so
+// ParseApplications dropped it while Node and the web still showed it.
+func TestSplitTrackerRowMatchesNodeReader(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "..", "test-fixtures", "tracker-row-split-parity.json"))
+	if err != nil {
+		t.Fatalf("read shared row-split parity fixture: %v", err)
+	}
+	var fixture struct {
+		Cases []struct {
+			Name  string   `json:"name"`
+			Line  string   `json:"line"`
+			Cells []string `json:"cells"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(content, &fixture); err != nil {
+		t.Fatalf("parse shared row-split parity fixture: %v", err)
+	}
+	if len(fixture.Cases) == 0 {
+		t.Fatal("shared row-split parity fixture has no cases")
+	}
+	for _, tc := range fixture.Cases {
+		if got := splitTrackerRow(tc.Line); !reflect.DeepEqual(got, tc.Cells) {
+			t.Errorf("%s: splitTrackerRow(%q) = %q, Node reader gives %q", tc.Name, tc.Line, got, tc.Cells)
+		}
+	}
+}
+
+// A pipe row whose notes hold a tab must still reach the pipeline.
+func TestParseApplicationsKeepsPipeRowWithTabInNotes(t *testing.T) {
+	tempDir, _ := writeTracker(t, "# Applications Tracker\n\n"+
+		"| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"+
+		"|---|------|---------|------|-------|--------|-----|--------|-------|\n"+
+		"| 7 | 2026-09-01 | Example Co | Engineer | 4.2/5 | Applied | ✅ | — | recruiter said:\tcall Tue |\n")
+	apps := mustParseApplications(t, tempDir)
+	if len(apps) != 1 {
+		t.Fatalf("expected 1 application, got %d", len(apps))
+	}
+	if apps[0].Company != "Example Co" || apps[0].Status != "Applied" {
+		t.Errorf("row parsed as company %q status %q, want Example Co / Applied", apps[0].Company, apps[0].Status)
+	}
+}
+
 // describeTrackerLock reports whether a lock directory is still present, and
 // who owns it if so.
 //
@@ -832,12 +1001,12 @@ func describeTrackerLock(dir string) string {
 	if err != nil {
 		return fmt.Sprintf("lock dir %s could not be examined: %v", dir, err)
 	}
-	owner, ownerErr := readTrackerLockOwner(dir)
+	pid, token, startedAt, ownerErr := readNodeTrackerLockOwner(dir)
 	if ownerErr != nil {
 		return fmt.Sprintf("lock dir %s STILL EXISTS (mode %v); owner unreadable: %v", dir, info.Mode(), ownerErr)
 	}
 	return fmt.Sprintf("lock dir %s STILL EXISTS, held by pid %d token %s since %s — the release did not remove it",
-		dir, owner.PID, owner.Token, owner.StartedAt)
+		dir, pid, token, startedAt)
 }
 
 func TestReadFileHeadReturnsAtMostNBytes(t *testing.T) {
@@ -896,5 +1065,54 @@ func TestParseApplicationsReadsOnlyTheReportHeaderForURLs(t *testing.T) {
 	}
 	if got := apps[1].JobURL; got != "" {
 		t.Errorf("a URL past the header must not be used, got %q", got)
+	}
+}
+
+func TestNormalizeStatusNegatedEvaluadoIsNotEvaluated(t *testing.T) {
+	if got := NormalizeStatus("Evaluado"); got != "evaluated" {
+		t.Fatalf("Evaluado = %q, want evaluated", got)
+	}
+	if got := NormalizeStatus("No evaluado"); got == "evaluated" {
+		t.Fatalf("No evaluado normalized to evaluated")
+	}
+}
+
+// A date joined by a hyphen is the form normalize-statuses.mjs accepts
+// (`Contestada-2026-01-02`, tests/normalize-statuses-dated-cells.test.mjs), and
+// tracker cells carry it. Left whole, the cell reached the alias match as
+// "contestada-2026-01-02" and came back unknown, so the dashboard dropped it
+// from the responded and active counts.
+func TestNormalizeStatusHyphenJoinedDate(t *testing.T) {
+	cases := map[string]string{
+		"Contestada-2026-01-02":    "responded",
+		"Respondida-2026-01-02":    "responded",
+		"Evaluado-2026-01-02":      "evaluated",
+		"**Interview**-2026-01-02": "interview",
+		"Rechazado-2026-01-02":     "rejected",
+	}
+	for in, want := range cases {
+		if got := NormalizeStatus(in); got != want {
+			t.Fatalf("%q = %q, want %q", in, got, want)
+		}
+	}
+	// The negated form still reads as no state at all, as it does undated.
+	if got := NormalizeStatus("No evaluado-2026-05-01"); got == "evaluated" {
+		t.Fatalf("No evaluado-2026-05-01 = evaluated")
+	}
+}
+
+func TestNormalizeStatusDatedSpanishAliases(t *testing.T) {
+	cases := map[string]string{
+		"Contestada - 2026-05-01": "responded",
+		"Respondida - 2026-05-01": "responded",
+		"Evaluado - 2026-05-01":   "evaluated",
+	}
+	for in, want := range cases {
+		if got := NormalizeStatus(in); got != want {
+			t.Fatalf("%q = %q, want %q", in, got, want)
+		}
+	}
+	if got := NormalizeStatus("No evaluado - 2026-05-01"); got == "evaluated" {
+		t.Fatalf("No evaluado - date = evaluated")
 	}
 }

@@ -183,6 +183,40 @@ closedVdab.result === 'expired' && closedVdab.code === 'expired_body'
   ? pass('VDAB "Deze vacature is niet meer gepubliceerd" -> expired, despite its "Solliciteer nu"')
   : fail(`closed VDAB vacancy classified ${closedVdab.result}/${closedVdab.code}, expected expired/expired_body`);
 
+console.log('\nliveness-core — Polish closure banners (pracuj.pl) beat the "Aplikuj" control');
+
+// pracuj.pl keeps an archived offer's full page, "Aplikuj" button included,
+// and marks it closed only in a banner. Before these patterns the visible
+// apply control won and every archived offer read as active.
+const pracujUrl = 'https://www.pracuj.pl/praca/dyrektor-operacyjny-warszawa,oferta,1004567890';
+const polishBody = 'Twój zakres obowiązków\nZarządzanie operacjami w regionie, odpowiedzialność za budżet i zespół.\n'.repeat(4);
+const pracuj = (banner) => classifyLiveness({
+  status: 200,
+  requestedUrl: pracujUrl,
+  finalUrl: pracujUrl,
+  bodyText: `${banner}Dyrektor operacyjny\nWarszawa\n${polishBody}`,
+  applyControls: ['Aplikuj'],
+});
+for (const banner of [
+  'Ogłoszenie wygasło',
+  'OGLOSZENIE WYGASLO',
+  'Pracodawca zakończył zbieranie zgłoszeń na tę ofertę',
+  'Oferta jest nieaktualna',
+  'Oferta archiwalna',
+  'Kandydaci nie są już akceptowani',
+]) {
+  const r = pracuj(`${banner}\n`);
+  r.result === 'expired' && r.code === 'expired_body'
+    ? pass(`pracuj.pl "${banner}" -> expired, despite its "Aplikuj"`)
+    : fail(`pracuj.pl "${banner}" classified ${r.result}/${r.code}, expected expired/expired_body`);
+}
+
+// The same page without a banner is a live offer and must stay active.
+const livePracuj = pracuj('');
+livePracuj.result === 'active'
+  ? pass('pracuj.pl offer without a closure banner stays active')
+  : fail(`live pracuj.pl offer classified ${livePracuj.result}/${livePracuj.code}, expected active`);
+
 console.log('\nliveness-core — the getManfred Apply control, and the date a closed posting shows');
 
 // getManfred labels Apply "¡Apúntame!" ("sign me up"); the walk reads the
@@ -246,6 +280,156 @@ const closedEnglish = classifyLiveness({
 closedEnglish.result === 'expired' && closedEnglish.code === 'expired_body'
   ? pass('a closed getManfred posting in English -> expired, despite its "Can I apply...?" FAQ button')
   : fail(`closed getManfred posting in English classified ${closedEnglish.result}/${closedEnglish.code}, expected expired/expired_body`);
+
+console.log('\nliveness-core — the HiringRoom Apply control');
+
+// HiringRoom labels Apply "Postularse", and the walk reads it twice: the button
+// under the title and the one after the description. With no pattern for it, a
+// live posting read no_apply_control and scan --verify dropped it (#4832). The
+// controls below are what the walk returns on a live posting.
+const hiringRoomUrl = 'https://growuphr.hiringroom.com/jobs/get_vacancy/6a2314c34cf88a4172be80c2';
+const hiringRoomBody = 'Descripción del puesto\nNos encontramos en la búsqueda de un Service Desk Manager para liderar una operación global de soporte.\n'.repeat(4);
+const hiringRoomChrome = ['Portal de empleos', 'Compartir', '¿Cómo me postulo?', 'Actualizá tu perfil', 'Contacto con soporte', 'Cancelar', 'Enviar'];
+const hiringRoomApply = classifyLiveness({
+  status: 200,
+  requestedUrl: hiringRoomUrl,
+  finalUrl: hiringRoomUrl,
+  bodyText: hiringRoomBody,
+  applyControls: ['Postularse', 'Postularse', ...hiringRoomChrome],
+});
+hiringRoomApply.result === 'active' && hiringRoomApply.code === 'apply_control_visible'
+  ? pass('"Postularse" marks a HiringRoom posting active')
+  : fail(`"Postularse" classified ${hiringRoomApply.result}/${hiringRoomApply.code}, expected active/apply_control_visible`);
+
+// Every HiringRoom posting also links the help article "¿Cómo me postulo?"
+// ("how do I apply?"). The pattern reads the label, not the verb, so the help
+// link alone is not an Apply control.
+const hiringRoomHelp = classifyLiveness({
+  status: 200,
+  requestedUrl: hiringRoomUrl,
+  finalUrl: hiringRoomUrl,
+  bodyText: hiringRoomBody,
+  applyControls: hiringRoomChrome,
+});
+hiringRoomHelp.result === 'uncertain' && hiringRoomHelp.code === 'no_apply_control'
+  ? pass('the "¿Cómo me postulo?" help link is not an Apply control')
+  : fail(`the help link alone classified ${hiringRoomHelp.result}/${hiringRoomHelp.code}, expected uncertain/no_apply_control`);
+
+console.log('\nliveness-core — the Computrabajo Apply control');
+
+// Computrabajo labels Apply "Postularme". Without a pattern for it every live
+// posting read no_apply_control and scan --verify dropped it (16 of 83 on
+// 2026-11-18). The label counts at the start of a control only, so a help link
+// such as "¿Cómo postularme?" is not an Apply control.
+const computrabajoUrl = 'https://ar.computrabajo.com/ofertas-de-trabajo/oferta-de-trabajo-de-administrador-de-infraestructura-y-seguridad-it-en-rosario-003A801106BD682E61373E686DCF3405';
+const computrabajoBody = 'Descripción de la oferta\nAdministrar y mantener la infraestructura de servidores físicos y virtuales, redes, storage y servicios en la nube.\n'.repeat(4);
+for (const label of ['Postularme', 'Postularme ahora']) {
+  const computrabajoApply = classifyLiveness({
+    status: 200,
+    requestedUrl: computrabajoUrl,
+    finalUrl: computrabajoUrl,
+    bodyText: computrabajoBody,
+    applyControls: ['Guardar', label],
+  });
+  computrabajoApply.result === 'active' && computrabajoApply.code === 'apply_control_visible'
+    ? pass(`"${label}" marks a Computrabajo posting active`)
+    : fail(`"${label}" classified ${computrabajoApply.result}/${computrabajoApply.code}, expected active/apply_control_visible`);
+}
+const computrabajoHelp = classifyLiveness({
+  status: 200,
+  requestedUrl: computrabajoUrl,
+  finalUrl: computrabajoUrl,
+  bodyText: computrabajoBody,
+  applyControls: ['Guardar', '¿Cómo postularme?'],
+});
+computrabajoHelp.result === 'uncertain' && computrabajoHelp.code === 'no_apply_control'
+  ? pass('the "¿Cómo postularme?" help link is not an Apply control')
+  : fail(`the help link alone classified ${computrabajoHelp.result}/${computrabajoHelp.code}, expected uncertain/no_apply_control`);
+
+console.log('\nliveness-core — the Apple "Submit Resume" control');
+
+// jobs.apple.com labels Apply "Submit Resume". Without a pattern for it a live
+// posting read no_apply_control. The label counts on that host only, and at the
+// start of a control only, so a link that merely contains the phrase is not an
+// Apply control.
+const appleUrl = 'https://jobs.apple.com/en-us/details/200000000/software-engineer';
+const appleBody = 'Summary\nJoin a team that builds and operates the services behind products used by people around the world.\n'.repeat(4);
+// The control walk joins the visible text and the aria-label into one string.
+for (const label of ['Submit Resume', 'Submit Résumé', 'Submit Resume Submit Resume: Software Engineer 200000000']) {
+  const appleApply = classifyLiveness({
+    status: 200,
+    requestedUrl: appleUrl,
+    finalUrl: appleUrl,
+    bodyText: appleBody,
+    applyControls: ['Share', label],
+  });
+  appleApply.result === 'active' && appleApply.code === 'apply_control_visible'
+    ? pass(`"${label}" marks an Apple posting active`)
+    : fail(`"${label}" classified ${appleApply.result}/${appleApply.code}, expected active/apply_control_visible`);
+}
+const appleHelp = classifyLiveness({
+  status: 200,
+  requestedUrl: appleUrl,
+  finalUrl: appleUrl,
+  bodyText: appleBody,
+  applyControls: ['Share', 'How do I submit resume updates?'],
+});
+appleHelp.result === 'uncertain' && appleHelp.code === 'no_apply_control'
+  ? pass('a help link with "submit resume" mid-label is not an Apply control')
+  : fail(`the help link alone classified ${appleHelp.result}/${appleHelp.code}, expected uncertain/no_apply_control`);
+
+for (const otherUrl of [
+  'https://careers.example.com/job/200000000',
+  'https://jobs.apple.com.example.com/en-us/details/200000000/software-engineer',
+]) {
+  const elsewhere = classifyLiveness({
+    status: 200,
+    requestedUrl: otherUrl,
+    finalUrl: otherUrl,
+    bodyText: appleBody,
+    applyControls: ['Share', 'Submit Resume'],
+  });
+  const host = new URL(otherUrl).hostname;
+  elsewhere.result === 'uncertain' && elsewhere.code === 'no_apply_control'
+    ? pass(`"Submit Resume" on ${host} is not an Apply control`)
+    : fail(`"Submit Resume" on ${host} classified ${elsewhere.result}/${elsewhere.code}, expected uncertain/no_apply_control`);
+}
+
+console.log('\nliveness-core — Bulgarian apply controls');
+
+// dev.bg and zaplata.bg label Apply "Кандидатствай", wherewework.bg
+// "Кандидатствайте" / "Външно кандидатстване", jobtiger.bg "Кандидатстване".
+// Without them every live posting on those boards read no_apply_control and
+// scan --verify dropped it for good, as in #4832.
+const bulgarianBody = 'Описание на позицията\nТърсим опитен PHP разработчик, който да се присъедини към екипа ни и да работи по уеб приложения.\n'.repeat(4);
+for (const label of ['Кандидатствай', 'Кандидатствайте сега', 'КАНДИДАТСТВАЙ', 'Кандидатстване', 'Външно кандидатстване']) {
+  const bulgarianApply = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://www.wherewework.bg/bg/obiavi/backend-developer-php/115000',
+    finalUrl: 'https://www.wherewework.bg/bg/obiavi/backend-developer-php/115000',
+    bodyText: bulgarianBody,
+    applyControls: ['Запазете', label],
+  });
+  bulgarianApply.result === 'active' && bulgarianApply.code === 'apply_control_visible'
+    ? pass(`"${label}" marks a Bulgarian posting active`)
+    : fail(`"${label}" classified ${bulgarianApply.result}/${bulgarianApply.code}, expected active/apply_control_visible`);
+}
+
+// The noun counts only when it opens the label. jobtiger.bg's advice links end
+// with it, and "кандидати" (candidates) and "кандидатствахте" (you applied)
+// share the stem.
+for (const label of ['Мотивационното писмо Как да напишем добро писмо за кандидатстване', 'F.A.Q. Кандидати', 'Вече кандидатствахте']) {
+  const bulgarianNotApply = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://www.jobtiger.bg/obiavi-za-rabota/back-end-developer-330211-2',
+    finalUrl: 'https://www.jobtiger.bg/obiavi-za-rabota/back-end-developer-330211-2',
+    bodyText: bulgarianBody,
+    applyControls: [label],
+  });
+  bulgarianNotApply.result === 'uncertain' && bulgarianNotApply.code === 'no_apply_control'
+    ? pass(`"${label}" is not an Apply control`)
+    : fail(`"${label}" classified ${bulgarianNotApply.result}/${bulgarianNotApply.code}, expected uncertain/no_apply_control`);
+}
 
 console.log('\nliveness-core — role/position "is closed" and bare "Job Expired" banners classify as expired');
 
@@ -575,6 +759,34 @@ closureVerdict('Salary data is not available at this time. Apply now.', ['Apply 
   ? pass('an availability mention on a live posting stays active')
   : fail('the new pattern over-triggered on a live posting');
 
+console.log('\nliveness-core — Built In\'s "Sorry, this job was removed" banner beats its APPLY control (#6327)');
+
+// Built In keeps a removed posting's whole JD and its APPLY control, and says
+// it is gone only in a banner under the title. Before the pattern the APPLY
+// control won and the posting read active.
+const builtInUrl = 'https://builtin.com/job/director-software-engineering/11667112';
+const builtInJd = 'What you will do\nLead the platform engineering organization and own delivery across teams.\n'.repeat(4);
+const builtIn = (banner, applyControls = ['APPLY']) => classifyLiveness({
+  status: 200,
+  requestedUrl: builtInUrl,
+  finalUrl: builtInUrl,
+  bodyText: `JPMorganChase\nDirector of Software Engineering\n${banner}Be an Early Applicant\n${builtInJd}`,
+  applyControls,
+});
+
+// The reported page, banner as browser-extract read it.
+const removedBuiltIn = builtIn('Sorry, this job was removed\n Sorry, this job was removed at 08:47 p.m. (UTC) on Wednesday, Oct 14, 2026\n');
+removedBuiltIn.result === 'expired' && removedBuiltIn.code === 'expired_body'
+  ? pass('Built In "Sorry, this job was removed" -> expired, despite its APPLY')
+  : fail(`removed Built In posting classified ${removedBuiltIn.result}/${removedBuiltIn.code}, expected expired/expired_body`);
+
+// Negative control: a live posting stays active, including one whose
+// "Similar Jobs" list shows a "Job removed" badge on another listing.
+const liveBuiltIn = builtIn('Similar Jobs\nStaff Engineer\nJob removed\n');
+liveBuiltIn.result === 'active'
+  ? pass('a live Built In posting with a sibling "Job removed" badge stays active')
+  : fail(`live Built In posting classified ${liveBuiltIn.result}/${liveBuiltIn.code}, expected active`);
+
 console.log('\nliveness-core — CareerViet: Vietnamese Apply label, and the deadline that closes a posting (#4832)');
 
 // A CareerViet page as the browser reads it: the info block carries the
@@ -720,3 +932,152 @@ isUnreadableVerdict({ result: 'expired', code: 'hard_expired' }) === false
   && isUnreadableVerdict(undefined) === false
   ? pass('closed, active, other uncertain and missing verdicts are not unreadable')
   : fail('isUnreadableVerdict over-matched a non-insufficient_content verdict');
+
+// ── isClosureEvidence: only closure EVIDENCE closes a tracker row ────────────
+//
+// check-liveness.mjs --discard-expired used to take every `expired` verdict and
+// write Discarded to the tracker. An unreadable page is `expired` too, so an
+// Evaluated row whose posting was merely slow to render was closed out with the
+// note "posting closed". The two other callers already excluded it by copying
+// the rule; the destructive one never did. One predicate now serves all three.
+import { isClosureEvidence, discardableExpiredUrls } from '../liveness-core.mjs';
+import { readFileSync as readLivenessSource } from 'node:fs';
+import { fileURLToPath as toLivenessPath } from 'node:url';
+
+// The premise, asserted rather than assumed: a REAL unreadable verdict from the
+// classifier is `uncertain`. An older or hand-built verdict can still carry the
+// same code as `expired`, which is why `expired` alone cannot gate a write.
+unreadableProbe.result === 'uncertain'
+  ? pass('premise: classifyLiveness() reports an unreadable page as uncertain')
+  : fail(`premise failed: an unreadable page classified as ${unreadableProbe.result}, not uncertain`);
+const legacyUnreadable = { result: 'expired', code: 'insufficient_content' };
+
+isClosureEvidence({ result: 'expired', code: 'hard_expired' }) === true
+  && isClosureEvidence(unreadableProbe) === false
+  && isClosureEvidence(legacyUnreadable) === false
+  && isClosureEvidence({ result: 'uncertain', code: 'bot_challenge' }) === false
+  && isClosureEvidence({ result: 'active' }) === false
+  && isClosureEvidence(null) === false
+  ? pass('closure evidence is a real expired verdict, never an unreadable, uncertain or missing one')
+  : fail('isClosureEvidence accepted something that does not prove the posting closed');
+
+{
+  const { closed, unreadable } = discardableExpiredUrls([
+    { url: 'https://jobs.example.com/closed', result: 'expired', code: 'hard_expired' },
+    { ...unreadableProbe, url: 'https://jobs.example.com/still-loading' },
+    { ...legacyUnreadable, url: 'https://jobs.example.com/old-verdict' },
+    { url: 'https://jobs.example.com/live', result: 'active' },
+    { url: 'https://jobs.example.com/wall', result: 'uncertain', code: 'bot_challenge' },
+    { result: 'expired', code: 'hard_expired' },          // no url: nothing to discard
+  ]);
+  JSON.stringify(closed) === JSON.stringify(['https://jobs.example.com/closed'])
+    ? pass('--discard-expired closes only the posting with closure evidence')
+    : fail(`--discard-expired would close ${JSON.stringify(closed)} — an unreadable page must not be among them`);
+  JSON.stringify(unreadable) === JSON.stringify(['https://jobs.example.com/still-loading', 'https://jobs.example.com/old-verdict'])
+    ? pass('unreadable pages are reported, uncertain or expired, not silently dropped')
+    : fail(`unreadable pages not reported correctly: ${JSON.stringify(unreadable)}`);
+}
+
+{
+  // A guard on the CLI itself. Testing the helper proves nothing if
+  // check-liveness.mjs stops calling it, which is the shape this bug took.
+  const cliPath = toLivenessPath(new URL('../check-liveness.mjs', import.meta.url));
+  const cli = readLivenessSource(cliPath, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:])\/\/[^\n]*/g, '$1 ');
+  cli.includes('discardableExpiredUrls(')
+    && !/verdicts\.filter\(\s*\(?\s*v\s*\)?\s*=>\s*v\.result\s*===\s*'expired'\s*\)/.test(cli)
+    ? pass('check-liveness.mjs --discard-expired selects URLs through the shared predicate')
+    : fail('check-liveness.mjs builds its discard list without discardableExpiredUrls() — an unreadable page would be closed');
+}
+
+console.log('\nliveness-core — Norwegian apply controls');
+
+// arbeidsplassen.no labels Apply "Gå til søknad"; Jobbnorge and employer sites
+// use "Send søknad", "Søk på stillingen", "Søk nå" and "Søk her". Without them
+// every live Norwegian posting read no_apply_control (#6620).
+const norwegianBody = 'Om stillingen\nVi søker en avdelingsdirektør som skal lede plattform og infrastruktur i en stor offentlig virksomhet.\n'.repeat(4);
+for (const label of ['Gå til søknad', 'Send søknad', 'Søk på stillingen', 'Søk på denne stillingen', 'Søk nå', 'Søk her', 'GÅ TIL SØKNAD']) {
+  const norwegianApply = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://arbeidsplassen.nav.no/stillinger/stilling/022e0f20-ab6f-4fa8-ae75-8db6143c5d51',
+    finalUrl: 'https://arbeidsplassen.nav.no/stillinger/stilling/022e0f20-ab6f-4fa8-ae75-8db6143c5d51',
+    bodyText: norwegianBody,
+    applyControls: ['Lagre favoritt', label],
+  });
+  norwegianApply.result === 'active' && norwegianApply.code === 'apply_control_visible'
+    ? pass(`"${label}" marks a Norwegian posting active`)
+    : fail(`"${label}" classified ${norwegianApply.result}/${norwegianApply.code}, expected active/apply_control_visible`);
+}
+
+// Bare "Søk" is also every Norwegian site's search button, and the deadline
+// line and the "Søknadsfrist" label share the stem. None of them is Apply.
+for (const label of ['Søk', 'Søk etter stillinger', 'Søknadsfrist', 'Søk senest mandag 16. november']) {
+  const norwegianNotApply = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://arbeidsplassen.nav.no/stillinger/stilling/022e0f20-ab6f-4fa8-ae75-8db6143c5d51',
+    finalUrl: 'https://arbeidsplassen.nav.no/stillinger/stilling/022e0f20-ab6f-4fa8-ae75-8db6143c5d51',
+    bodyText: norwegianBody,
+    applyControls: [label],
+  });
+  norwegianNotApply.result === 'uncertain' && norwegianNotApply.code === 'no_apply_control'
+    ? pass(`"${label}" is not an Apply control`)
+    : fail(`"${label}" classified ${norwegianNotApply.result}/${norwegianNotApply.code}, expected uncertain/no_apply_control`);
+}
+
+// A closed Norwegian posting can keep its "Søk her" link next to the closure
+// banner. The banner wins; a deadline still ahead does not (#6620).
+// "Søk etter stillinger" is site chrome, not a clause opener: it can sit on the
+// banner's own line and must not hide the closure. Neither may a "Sorter etter
+// søknadsfrist" sort control joined to the banner: its "etter" opens no clause
+// around the banner (#6788).
+for (const notice of ['Søknadsfristen er utløpt', 'Søknadsfristen har gått ut', 'Stillingen er ikke lenger ledig', 'Denne annonsen er utløpt', 'Stillingen er besatt', 'Søk etter stillinger Søknadsfristen er utløpt', 'Sorter etter søknadsfrist Stillingen er besatt', 'Sorter etter søknadsfrist\nStillingen er besatt', 'Sorter etter søknadsfrist Søknadsfristen er utløpt']) {
+  const closed = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://karriere.example.no/ledig-stilling/lagerleder',
+    finalUrl: 'https://karriere.example.no/ledig-stilling/lagerleder',
+    bodyText: `${notice}\n${norwegianBody}`,
+    applyControls: ['Søk her'],
+  });
+  closed.result === 'expired'
+    ? pass(`"${notice}" marks a Norwegian posting closed despite "Søk her"`)
+    : fail(`"${notice}" classified ${closed.result}/${closed.code}, expected expired`);
+}
+
+for (const notice of ['Når søknadsfristen er utløpt, blir søkerlisten offentliggjort', 'Etter at søknadsfristen er utløpt vil vi kalle inn til intervju', 'Søknader behandles etter søknadsfristen er utløpt', 'Søkerlisten blir offentlig så snart søknadsfristen har gått ut', 'Søknadsfrist: 20.11.2026', 'Søknadsfristen utløper 20. november', 'Søknadsfristen er 20. november', 'Stillingen er ledig fra 1. januar', 'Stillingen vil bli besatt så snart som mulig']) {
+  const open = classifyLiveness({
+    status: 200,
+    requestedUrl: 'https://karriere.example.no/ledig-stilling/lagerleder',
+    finalUrl: 'https://karriere.example.no/ledig-stilling/lagerleder',
+    bodyText: `${notice}\n${norwegianBody}`,
+    applyControls: ['Søk her'],
+  });
+  open.result === 'active' && open.code === 'apply_control_visible'
+    ? pass(`"${notice}" leaves a Norwegian posting active`)
+    : fail(`"${notice}" classified ${open.result}/${open.code}, expected active/apply_control_visible`);
+}
+
+console.log('\nliveness-core — the ITJobs.pt closed-ad banner');
+
+// ITJobs.pt answers a closed ad with HTTP 200, the banner below and a list of
+// related live ads; the apply addresses of a live ad sit behind a sign-in, so
+// neither page has an apply control. Before the pattern both read
+// no_apply_control (uncertain) and a closed ad was never dropped.
+const itjobsUrl = 'https://www.itjobs.pt/oferta/517413/devsecops';
+const itjobsRelated = 'Outros anúncios relacionados poderão ser do seu interesse:\nSenior DevSecOps Engineer\nLisboa\nPlatform Engineer\nPorto\n'.repeat(3);
+const itjobs = (bodyText, applyControls = []) => classifyLiveness({ status: 200, requestedUrl: itjobsUrl, finalUrl: itjobsUrl, bodyText, applyControls });
+for (const banner of [
+  'Anúncio inactivo\nO anúncio que procura expirou ou terá já sido removido.',
+  'O ANUNCIO QUE PROCURA EXPIROU OU TERA JA SIDO REMOVIDO',
+]) {
+  for (const controls of [[], ['Candidatar']]) {
+    const r = itjobs(`${banner}\n${itjobsRelated}`, controls);
+    r.result === 'expired' && r.code === 'expired_body'
+      ? pass(`ITJobs.pt "${banner.split('\n').pop()}" -> expired (controls: ${controls.length})`)
+      : fail(`ITJobs.pt closed ad classified ${r.result}/${r.code}, expected expired/expired_body`);
+  }
+}
+// A live ad whose copy says a certificate or a contract expired stays as it was.
+const itjobsLive = itjobs(`DevSecOps Engineer\nO certificado do anúncio anterior expirou; procuramos alguém para o renovar.\n${itjobsRelated}`);
+itjobsLive.result !== 'expired'
+  ? pass('ITJobs.pt live ad that mentions "expirou" elsewhere is not read as closed')
+  : fail(`ITJobs.pt live ad classified ${itjobsLive.result}/${itjobsLive.code}, expected not expired`);

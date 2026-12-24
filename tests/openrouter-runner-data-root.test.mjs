@@ -52,7 +52,9 @@ function makeDataRoot() {
 
 // CAREER_OPS_TRACKER and CAREER_OPS_REPORTS_DIR are cleared: both outrank the
 // resolved root, so leaving a developer's own exports in place would mask the bug
-// and point the allocator at their real reports directory (#3988).
+// and point the allocator at their real reports directory (#3988). The batch
+// state is the fixture's: by default the allocator reads the checkout's, where a
+// failed row would move the number these cases assert on.
 function env(dir, extra = {}) {
   return {
     ...process.env,
@@ -60,6 +62,7 @@ function env(dir, extra = {}) {
     CAREER_OPS_ROOT: '',
     CAREER_OPS_TRACKER: '',
     CAREER_OPS_REPORTS_DIR: '',
+    CAREER_OPS_BATCH_STATE: join(dir, 'batch', 'batch-state.tsv'),
     ...extra,
   };
 }
@@ -330,10 +333,14 @@ for (const dir of cleanup) rmSync(dir, { recursive: true, force: true, maxRetrie
   const systemReads = [...src.matchAll(/readSystemFile\('([^']+)'\)/g)].map((m) => m[1]);
   const SYSTEM_MODES = ['modes/_shared.md', 'modes/oferta.md', 'modes/auto-pipeline.md', 'modes/apply.md'];
   const stray = systemReads.filter((f) => !SYSTEM_MODES.includes(f));
+  // resolveEvalModeFiles() lists the market mode sets under CODE_ROOT/modes
+  // and returns only modes/... paths, which the runner then reads through
+  // readSystemFile().
   const otherUses = src.split('\n').filter((line) => line.includes('CODE_ROOT')
     && !line.trim().startsWith('//')
     && !/^const CODE_ROOT = __dirname;$/.test(line.trim())
-    && !/path\.join\(CODE_ROOT, relPath\)/.test(line));
+    && !/path\.join\(CODE_ROOT, relPath\)/.test(line)
+    && !/resolveEvalModeFiles\(CODE_ROOT, /.test(line));
   if (systemReads.length > 0 && stray.length === 0 && otherUses.length === 0) {
     pass('CODE_ROOT is reached only through readSystemFile(), and only for system modes');
   } else {

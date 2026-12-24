@@ -10,6 +10,7 @@
  *      node analyze-patterns.mjs --summary (human-readable table)
  *      node analyze-patterns.mjs --min-threshold 3
  *      node analyze-patterns.mjs --min-vendor-n 8   (per-vendor sample floor)
+ *      node analyze-patterns.mjs --min-family-n 20  (role-family suggestion floor)
  *      node analyze-patterns.mjs --self-test
  */
 
@@ -18,10 +19,12 @@ import { join, dirname, relative, isAbsolute, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { loadYaml } from './lib/yaml-document.mjs';
+import { loadMachineSummary } from './lib/machine-summary.mjs';
 import { resolveColumns, parseTrackerRow, normalizeVia, firstLinkTarget } from './tracker-parse.mjs';
 import { getCareerOpsRoot, resolveTrackerPath } from './path-resolver.mjs';
 import { loadCanonicalStates, resolveCanonicalStateId, foldStatusInput, trackerLinkDirsFor, resolveWorkspaceRoot, resolveWorkspaceRootFor } from './tracker-utils.mjs';
 import { atsVendorOf } from './ats-vendor.mjs';
+import { parseStatusLogStages, recoverFunnelStages } from './funnel-stages.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { localToday } from './lib/local-today.mjs';
 
@@ -90,17 +93,25 @@ const MACHINE_SUMMARY_FIELDS = new Set([
   // logic yet, deliberately: importance is score-neutral, so nothing that folds
   // historical scores may start reading it without its own design pass.
   'requirement_importance',
+  // Optional positioning label beside the 1-5 score (RFC #4720): challenge,
+  // target, safety_net, out_of_scope or unknown, with its reason and the four
+  // evidence inputs. Allowlisted so it round-trips; report output only, and
+  // nothing that folds historical scores may read it to change a score.
+  'positioning_band',
+  'positioning_band_reason',
+  'positioning_band_evidence',
 ]);
 
 const args = process.argv.slice(2);
 
-const KNOWN_FLAGS = ['--min-threshold', '--min-vendor-n', '--self-test', '--summary', '--help', '-h'];
-const VALUE_FLAGS = ['--min-threshold', '--min-vendor-n'];
+const KNOWN_FLAGS = ['--min-threshold', '--min-vendor-n', '--min-family-n', '--self-test', '--summary', '--help', '-h'];
+const VALUE_FLAGS = ['--min-threshold', '--min-vendor-n', '--min-family-n'];
 const USAGE = `Usage:
   node analyze-patterns.mjs                       # analyze application patterns as JSON
   node analyze-patterns.mjs --summary             # print a human-readable summary
   node analyze-patterns.mjs --min-threshold <n>   # minimum submitted applications required (default: 5)
   node analyze-patterns.mjs --min-vendor-n <n>    # minimum sample per vendor/channel (default: 8)
+  node analyze-patterns.mjs --min-family-n <n>    # minimum applications per role family before a suggestion (default: 20)
   node analyze-patterns.mjs --self-test           # run the built-in consistency checks
   node analyze-patterns.mjs --help                # show this message`;
 
@@ -300,7 +311,7 @@ const ADVANCED_STATUSES = new Set(['responded', 'assessment', 'interview', 'offe
 
 // Print order for the CONVERSION FUNNEL summary. A status absent here is
 // silently omitted from the printed funnel, so this must track states.yml.
-const FUNNEL_ORDER = ['evaluated', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
+const FUNNEL_ORDER = ['evaluated', 'speculative', 'applied', 'responded', 'assessment', 'interview', 'offer', 'hired', 'rejected', 'discarded', 'skip'];
 
 function normalizeList(value) {
   if (Array.isArray(value)) return value.map(v => String(v).trim()).filter(Boolean);
@@ -316,21 +327,11 @@ function normalizeScalar(value) {
 }
 
 export function parseMachineSummary(content) {
-  const fenceMatch = content.match(/##\s*Machine Summary\s*\n+```(?:yaml|yml|json)?\s*\n([\s\S]*?)\n```/i);
-  if (!fenceMatch) return null;
-
-  const raw = fenceMatch[1].trim();
-  if (!raw) return null;
-
-  try {
-    const parsed = loadYaml(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return Object.fromEntries(
-      Object.entries(parsed).filter(([key]) => MACHINE_SUMMARY_FIELDS.has(key))
-    );
-  } catch {
-    return null;
-  }
+  const parsed = loadMachineSummary(content);
+  if (!parsed) return null;
+  return Object.fromEntries(
+    Object.entries(parsed).filter(([key]) => MACHINE_SUMMARY_FIELDS.has(key))
+  );
 }
 
 // --- Via channel analysis (#1596 follow-up) ---
@@ -350,7 +351,10 @@ function buildViaChannelAnalysis(submitted, isAdvanced, minSample = MIN_VENDOR_N
   const isDirect = (v) => v === '—' || v === '-';
   const agencySubmitted = submitted.filter(e => { const v = viaOf(e); return v !== '' && !isDirect(v); });
   const directSubmitted = submitted.filter(e => isDirect(viaOf(e)));
-  const rate = (arr) => (arr.length > 0 ? Math.round((arr.filter(isAdvanced).length / arr.length) * 100) : 0);
+  // null, not 0, for a channel nothing went through, as decidedRate is: a
+  // "direct 0 apps 0% advance" line reads as a channel that was tried and
+  // failed, for a user who simply applies through agencies.
+  const rate = (arr) => (arr.length > 0 ? Math.round((arr.filter(isAdvanced).length / arr.length) * 100) : null);
 
   const byAgency = new Map();
   for (const e of agencySubmitted) {
@@ -392,32 +396,170 @@ function buildViaChannelAnalysis(submitted, isAdvanced, minSample = MIN_VENDOR_N
 // Canonical display spelling keyed by lowercased alias, so "react native" /
 // "NODEJS" collapse into one bucket rather than one per case variant.
 const TECH_CANONICAL = new Map([
-  'JavaScript', 'TypeScript', 'Python', 'Ruby', 'Java', 'Go', 'Rust',
-  'React Native', 'React', 'Angular', 'Django', 'Flask', 'Rails', 'PHP',
-  'Laravel', 'Symfony', 'Kotlin', 'Swift', 'C++', 'C#', '.NET', 'MongoDB',
-  'MySQL', 'PostgreSQL', 'Redis', 'GraphQL', 'REST', 'AWS', 'GCP', 'Azure',
-  'Docker', 'Kubernetes', 'Terraform', 'Supabase', 'Inngest',
+  'JavaScript', 'TypeScript', 'Python', 'Ruby', 'Java', 'Rust',
+  'React Native', 'React', 'Angular', 'Next.js', 'Django', 'Flask', 'FastAPI',
+  'Rails', 'PHP', 'Laravel', 'Symfony', 'Kotlin', 'Swift',
+  'C++', 'C#', '.NET', 'MongoDB', 'MySQL', 'PostgreSQL', 'Elasticsearch', 'Redis',
+  'Snowflake', 'BigQuery', 'Databricks', 'Airflow', 'dbt', 'gRPC',
+  'GraphQL', 'REST', 'AWS', 'GCP', 'Azure', 'Docker', 'Kubernetes', 'Terraform',
+  'CI/CD', 'PyTorch', 'TensorFlow', 'Supabase', 'Inngest',
 ].map(t => [t.toLowerCase(), t]));
 TECH_CANONICAL.set('node.js', 'Node.js').set('nodejs', 'Node.js');
 TECH_CANONICAL.set('vue.js', 'Vue.js').set('vuejs', 'Vue.js');
+TECH_CANONICAL.set('next.js', 'Next.js').set('nextjs', 'Next.js');
+TECH_CANONICAL.set('reactjs', 'React').set('react.js', 'React');
+TECH_CANONICAL.set('golang', 'Go');
+TECH_CANONICAL.set('k8s', 'Kubernetes');
+TECH_CANONICAL.set('postgres', 'PostgreSQL');
+TECH_CANONICAL.set('mongo', 'MongoDB');
+TECH_CANONICAL.set('c sharp', 'C#');
+TECH_CANONICAL.set('dotnet', '.NET');
+TECH_CANONICAL.set('cicd', 'CI/CD').set('ci cd', 'CI/CD');
 
 // (?<!\w) / (?!\w) lookarounds, NOT \b: a trailing \b never matches after a
 // symbol edge, so "C++", "C#" and ".NET" — three of the most common stacks —
-// were silently never extracted, vanishing from the tech-gap rollup and the
-// "filter out roles requiring X" recommendation. Same symbol-edge fix that
-// skill-extract.mjs and upskill.mjs already carry. Ordered longest-first
-// (React Native before React) so the specific alternative wins at a position.
-const TECH_MENTION_RE = /(?<!\w)(JavaScript|TypeScript|Python|Ruby|Java|Go|Rust|Node\.?js|React Native|React|Angular|Vue\.?js|Django|Flask|Rails|PHP|Laravel|Symfony|Kotlin|Swift|C\+\+|C#|\.NET|MongoDB|MySQL|PostgreSQL|Redis|GraphQL|REST|AWS|GCP|Azure|Docker|Kubernetes|Terraform|Supabase|Inngest)(?!\w)/gi;
+// were silently never extracted. Bare "Go" stays OUT of this case-insensitive
+// pattern so prose ("ready to go", "go-to-market", "GO") never false-fires;
+// GO_MENTION_RE below handles exact-case "Go" safely in a separate pass.
+const TECH_MENTION_RE = /(?<!\w)(JavaScript|TypeScript|Python|Ruby|Java|Golang|Rust|Node\.?js|React Native|ReactJS|React\.js|React|Angular|Vue\.?js|Next\.?js|NextJS|Django|Flask|FastAPI|Rails|PHP|Laravel|Symfony|Kotlin|Swift|C\+\+|C#|C Sharp|\.NET|dotnet|MongoDB|Mongo|MySQL|PostgreSQL|Postgres|Elasticsearch|Redis|Snowflake|BigQuery|Databricks|Airflow|dbt|gRPC|GraphQL|REST|AWS|GCP|Azure|Docker|Kubernetes|k8s|Terraform|CI\/CD|CICD|PyTorch|TensorFlow|Supabase|Inngest)(?!\w)/gi;
+// Case-insensitive spelling of a literal word, so "Go-To-Market" and "Go To
+// Market" read as prose too while the "Go" itself stays exact-case.
+const ci = (w) => w.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
+// "Go-based" is the language; "Go-to-market" and friends are prose compounds.
+const GO_COMPOUND_PROSE = `(?!-(?:${ci('to')}-|${['getter', 'between', 'live', 'ahead', 'around', 'kart'].map(ci).join('|')})\\b)`;
+// Words after which "Go" is the verb: "Go live", "Go above and beyond".
+const GO_PROSE_NEXT = ['live', 'ahead', 'above', 'beyond', 'deeper', 'back', 'forward', 'through', 'on-?site'].map(ci).join('|');
+const GO_MENTION_RE = new RegExp(String.raw`(?<!\w)Go(?!\w)${GO_COMPOUND_PROSE}(?!\s+(?:${ci('to')}|${GO_PROSE_NEXT})\b)`, 'g');
+// "using Go to build ..." names the language even though "Go to" alone is
+// imperative prose ("Go to production ownership"): a language-use word before
+// Go lets the "to" through, unless the phrase is the "go to market" idiom.
+const GO_USE_WORDS = [['using'], ['in'], ['with'], ['of'], ['writing'], ['write'], ['knowing'], ['know'], ['proficient', 'in'], ['experience', 'in'], ['experience', 'with']]
+  .map(ws => ws.map(ci).join('\\s+')).join('|');
+const GO_USE_RE = new RegExp(String.raw`(?<=\b(?:${GO_USE_WORDS})\s+)Go(?!\w)${GO_COMPOUND_PROSE}(?!\s+(?:${GO_PROSE_NEXT})\b)(?!\s+${ci('to')}\s+${ci('market')}\b)`, 'g');
+// Words that are also ordinary English. They count as a technology only in the
+// spelling the technology uses (REST, Swift, React) and not before a prose noun
+// that makes them an adjective ("Swift turnaround"); "the rest of the week",
+// "swift turnaround" and "react quickly to incidents" must never read as a
+// stack requirement.
+const AMBIGUOUS_TECH = new Map([['rest', 'REST'], ['swift', 'Swift'], ['rails', 'Rails'], ['ruby', 'Ruby'], ['java', 'Java'], ['react', 'React']]);
+// A lowercase "rest" or "swift" is still the technology when the next word
+// says so ("rest API", "swift programming").
+const AMBIGUOUS_TECH_CONTEXT = {
+  rest: /^\s+(?:apis?|services?|endpoints?|architecture|backends?|clients?|framework|interfaces?)\b/i,
+  // "guard rails", "rails against" and "a cup of java" / "ruby red" are prose;
+  // a lowercase rails/ruby/java names the stack only when the next words say
+  // so ("rails framework", "ruby on rails", "java developer", "java 17").
+  rails: /^\s+(?:framework|developers?|development|engineers?|engineering|apps?|applications?|code|api|backends?|web|projects?|experience|\d+)\b/i,
+  ruby: /^\s+(?:on\s+rails\b|developers?|development|engineers?|engineering|programming|gems?|code|backends?|experience)/i,
+  java: /^\s+(?:developers?|development|engineers?|engineering|programming|code|backends?|spring(?:boot)?|jdk|jvm|ee|se|experience|\d+)\b/i,
+  // "react quickly" and "react to feedback" are the verb; a lowercase react
+  // names the library when the next word says so ("react developer",
+  // "react js", "react 18"); joined forms like "react/hooks" and the
+  // existing "react-native" spelling count too.
+  react: /^(?:-native|(?:\s+|[/-])(?:js|developers?|development|engineers?|engineering|components?|hooks?|apps?|applications?|code|front-?ends?|experience|\d+))\b/i,
+  // "swift programming" names the language outright. "swift development",
+  // "swift engineers" and the like name it too, unless the phrase goes on as an
+  // adjective ("swift development cycles", "swift code reviews").
+  swift: new RegExp(
+    String.raw`^\s+(?:(?:programming|ios|language|codebase|swiftui)\b|(?:development|developers?|engineers?|engineering|apps?|code)\b(?!\s+(?:of(?!\s+(?:ios|ipados|macos|watchos|swiftui|mobile|apps?|applications?|software|iphone)\b)|cycles?|turnaround|delivery|iterations?|reviews?|sprints?|loops?|pace|releases?|response|feedback|process|strateg(?:y|ies)|plans?)\b))`,
+    'i'),
+};
+// "ruby on rails" names both stacks even all-lowercase: the rails half carries
+// no following tech word, so the context rule above cannot see it. The Rails
+// mention is added from the "ruby on " prefix, deduped by index below.
+const RUBY_ON_RAILS_RE = /(?<=\bruby\s+on\s+)rails(?!\w)/gi;
+// "ruby red" is a colour, whatever the capitalization.
+// The one exception is the data structure: "Ruby red-black tree" is not the colour.
+// Any other "red-..." (red-colored, red-hot) and any "red" word stays prose.
+const RUBY_PROSE_NEXT = /^\s+red\b(?!-black(?:-tree)?\b)/i;
+// A skills lead-in or neighboring technology can also precede a verb:
+// "strong and react quickly", "Python and react promptly".
+const REACT_PROSE_NEXT = /^(?:[/-]to|(?:\s+|[/-])(?:quickly|calmly|appropriately|effectively|promptly|rapidly|immediately|accordingly|as\s+needed|and\s+remain))\b/i;
+// An all-caps JAVA / RUBY / RAILS / REACT is a deliberate spelling, not lowercase prose.
+const SHOUTED_TECH = new Set(['java', 'ruby', 'rails', 'react']);
+// A lowercase java / ruby / rails / react also names the stack in a skills
+// phrase ("lack of java", "experience with rails") or in a list next to another
+// technology ("java, spring", "python, java", "ruby/rails", "react, angular").
+const STACK_LEAD_IN = /(?:\b(?:lack\s+of|knowledge\s+of|experience\s+(?:with|in)|proficien(?:t|cy)\s+(?:in|with)|skills?\s+(?:in|with)|expertise\s+(?:in|with)|familiar(?:ity)?\s+with|background\s+in|strong|missing|without))\s+(?:(?:and|or)\s+)?$/i;
+const LIST_SEP = String.raw`\s*(?:,|/|&|\+|\band\b|\bor\b)\s*(?:(?:and|or)\s+)?`;
+const LIST_AFTER = new RegExp(`^${LIST_SEP}(${TECH_MENTION_RE.source}|spring(?:\\s*boot)?)`, 'i');
+const LIST_BEFORE = new RegExp(`(${TECH_MENTION_RE.source})${LIST_SEP}$`, 'i');
+/** Is the tech word a plain, unambiguous technology (not itself a lowercase ambiguous word)? */
+function isPlainTech(word) {
+  const lower = word.toLowerCase();
+  // java / ruby / rails / react vouch for one another in a list ("ruby/rails");
+  // rest and swift do not, since they are ordinary words more often than not.
+  return !AMBIGUOUS_TECH.has(lower) || word === AMBIGUOUS_TECH.get(lower) || SHOUTED_TECH.has(lower);
+}
+/** Does a lowercase ambiguous word sit in a skills phrase or a list of technologies? */
+function inStackList(text, start, end) {
+  if (STACK_LEAD_IN.test(text.slice(0, start))) return true;
+  const after = LIST_AFTER.exec(text.slice(end));
+  if (after && isPlainTech(after[1])) return true;
+  const before = LIST_BEFORE.exec(text.slice(0, start));
+  return Boolean(before && isPlainTech(before[1]));
+}
+const SWIFT_PROSE_NEXT = /^\s+(?:turnaround|response|reply|delivery|action|decision|resolution|execution|onboarding|hiring|feedback|progress|growth|learner|learners|mover|movers|pace|paced|moving)\b/i;
+
+// Clinical references to DBT use the same letters as the data tool.
+const DBT_THERAPY_NAME = String.raw`dialectical\s+behaviou?r(?:al)?\s+therapy`;
+// A wrapped line can break anywhere around the parentheses.
+const DBT_THERAPY_PREFIX = new RegExp(String.raw`\b${DBT_THERAPY_NAME}\s*\(\s*$`, 'i');
+const DBT_THERAPY_EXPANSION = new RegExp(String.raw`^\s*\(\s*${DBT_THERAPY_NAME}\s*\)`, 'i');
+// Wrapped text can also break between DBT and the word after it.
+const DBT_THERAPY_NEXT = /^(?:\s+and\s+CBT)?\s+(?:therapy|therapists?|clinicians?|interventions?)\b/i;
+// Model-building can use clinical dataset names, as in "build dbt therapy outcome models".
+const DBT_MODEL_VERB = /\b(?:build(?:s|ing)?|develop(?:s|ing)?|maintain(?:s|ing)?)\s+$/i;
+// The words before "models" must name the dataset: "interventions based on models
+// of ..." is a clause about the therapy, not a model being built.
+const DBT_MODEL_NEXT = /^(?:\s+(?!(?:and|or|based|on|of|for|from|with|in|by|to|using|about)\b)[\w-]+){1,3}\s+models?\b/i;
 
 /**
  * Canonical tech names mentioned in a gap description.
  * @param {string} description
- * @returns {string[]} Canonical tech names, one entry per mention (may repeat).
+ * @returns {string[]} Canonical tech names, one entry per mention in source order (may repeat).
  */
-function extractTechMentions(description) {
-  const matches = String(description ?? '').match(TECH_MENTION_RE);
-  if (!matches) return [];
-  return matches.map(m => TECH_CANONICAL.get(m.toLowerCase()) || m);
+export function extractTechMentions(description) {
+  const text = String(description ?? '');
+  const hits = [];
+  for (const m of text.matchAll(TECH_MENTION_RE)) {
+    const lower = m[0].toLowerCase();
+    if (lower === 'dbt') {
+      const head = text.slice(0, m.index);
+      const tail = text.slice(m.index + m[0].length);
+      if (DBT_THERAPY_EXPANSION.test(tail)
+        || (/^\s*\)/.test(tail) && DBT_THERAPY_PREFIX.test(head))) continue;
+      if (DBT_THERAPY_NEXT.test(tail)
+        && !(DBT_MODEL_VERB.test(head) && DBT_MODEL_NEXT.test(tail))) continue;
+    }
+    const exact = AMBIGUOUS_TECH.get(lower);
+    if (exact) {
+      const tail = text.slice(m.index + m[0].length);
+      const shouted = SHOUTED_TECH.has(lower) && m[0] === m[0].toUpperCase();
+      if (m[0] !== exact && !shouted) {
+        if (lower === 'react' && REACT_PROSE_NEXT.test(tail)) continue;
+        if (!AMBIGUOUS_TECH_CONTEXT[lower]?.test(tail)
+          && !(SHOUTED_TECH.has(lower) && inStackList(text, m.index, m.index + m[0].length))) continue;
+      }
+      if (exact === 'Swift' && SWIFT_PROSE_NEXT.test(text.slice(m.index + m[0].length))) continue;
+      if (exact === 'Ruby' && RUBY_PROSE_NEXT.test(text.slice(m.index + m[0].length))) continue;
+    }
+    hits.push({ index: m.index, tech: TECH_CANONICAL.get(lower) || m[0] });
+  }
+  const goAt = new Set();
+  for (const m of text.matchAll(RUBY_ON_RAILS_RE)) {
+    if (hits.some((h) => h.index === m.index)) continue;
+    hits.push({ index: m.index, tech: 'Rails' });
+  }
+  for (const re of [GO_MENTION_RE, GO_USE_RE]) {
+    for (const m of text.matchAll(re)) {
+      if (goAt.has(m.index)) continue;
+      goAt.add(m.index);
+      hits.push({ index: m.index, tech: 'Go' });
+    }
+  }
+  if (hits.length === 0) return [];
+  return hits.sort((a, b) => a.index - b.index).map(h => h.tech);
 }
 
 /**
@@ -556,6 +698,7 @@ requirement_importance:
     ['https://acme.wd1.myworkdayjobs.com/en-US/careers/job/R-1', 'workday'],
     ['https://careers.icims.com/jobs/9/x', 'icims'],
     ['https://jobs.dayforcehcm.com/en-US/co/CANDIDATEPORTAL/jobs/1', 'dayforce'],
+    ['https://acme.breezy.hr/p/abc-backend', 'breezy'],
     ['https://careers.example.com/jobs/1', 'careers.example.com'],
     ['not a url', null],
     ['', null],
@@ -565,6 +708,8 @@ requirement_importance:
     const got = atsVendorOf(url);
     if (got !== expected) failures.push(`atsVendorOf(${JSON.stringify(url)}) → ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`);
   }
+  // A vendor the shared detector knows for scan routing stays outside the analysis scope.
+  if (knownAtsVendorOf('https://acme.breezy.hr/p/abc-backend') !== null) failures.push('knownAtsVendorOf widened past VENDOR_ANALYSIS_SCOPE to breezy');
 
   // Report header fields survive the locale they were written in. French output
   // puts a space before the colon and accents "Archétype"; both used to make the
@@ -789,6 +934,31 @@ requirement_importance:
   if (classifyRemote('US-only remote') !== 'geo-restricted') {
     failures.push('classifyRemote geo-restricted precedence regressed');
   }
+  // Chinese Block A values (language.output: zh-CN) used to read as 'unknown'.
+  for (const [value, want] of [
+    ['远程为主：“可远程，仅限中国大陆境内”', 'regional remote'],
+    ['混合办公，每周 3 天到岗，新加坡', 'hybrid/onsite'],
+    ['每周 4 天到岗，不支持纯远程', 'hybrid/onsite'],
+    ['全球远程', 'global remote'],
+    ['全遠端', 'regional remote'],
+    // A negated requirement is not an onsite one.
+    ['全球远程，无需到岗', 'global remote'],
+    ['远程，不需要到岗', 'regional remote'],
+    ['無需進辦公室，全球遠端', 'global remote'],
+    // Every global rule runs before either regional fallback.
+    ['全球远程（fully remote）', 'global remote'],
+  ]) {
+    if (classifyRemote(value) !== want) failures.push(`classifyRemote('${value}') → '${classifyRemote(value)}', expected '${want}'`);
+  }
+  for (const [description, want] of [
+    ['工作地点冲突：上海徐汇每周 4 天到岗且不支持纯远程', 'geo-restriction'],
+    ['每周 4 天到岗，不支持纯远程', 'onsite-requirement'],
+    ['要求 8 年以上经验，年限不足', 'seniority-mismatch'],
+    ['薪资上限低于底线', 'other'],
+  ]) {
+    const got = extractBlockerType({ description, severity: 'hard stop' });
+    if (got !== want) failures.push(`extractBlockerType('${description}') → '${got}', expected '${want}'`);
+  }
 
   // Reports-root containment: a legit link stays inside reports/, a crafted
   // traversal link escapes root and must be rejected before parseReport. join()
@@ -854,6 +1024,16 @@ requirement_importance:
     }
   }
 
+  // Role-family interview rate (#6028): a small family must not earn a suggestion.
+  {
+    const rows = [];
+    for (let i = 1; i <= 8; i++) rows.push({ num: i, role: 'Office Administrator', normalizedStatus: i === 1 ? 'interview' : 'applied', report: null });
+    for (let i = 9; i <= 40; i++) rows.push({ num: i, role: 'Payroll Clerk', normalizedStatus: 'applied', report: null });
+    const rf = buildRoleFamilyInterviewRate(rows, '');
+    const admin = rf.families.find(f => f.family === 'Administrative');
+    if (admin?.verdict !== NOT_ENOUGH_DATA || rf.suggestions.length > 0) failures.push('role-family: 8 applications with 1 interview produced a suggestion');
+  }
+
   if (failures.length > 0) {
     console.error(`analyze-patterns self-test failed: ${failures.join('; ')}`);
     process.exit(1);
@@ -861,6 +1041,12 @@ requirement_importance:
 
   console.log('analyze-patterns self-test OK (Machine Summary parser + vendor detection + via channel analysis)');
   process.exit(0);
+}
+
+// The ledger sits next to the tracker (same rule as stats.mjs/funnel-velocity.mjs).
+function readStatusLog() {
+  const file = join(dirname(APPS_FILE), 'status-log.tsv');
+  return existsSync(file) ? readFileSync(file, 'utf-8') : '';
 }
 
 // --- Parse applications.md ---
@@ -960,7 +1146,7 @@ const ARCHETYPE_LABELS = [
   'Archetipo',  // it   — modes/it/annuncio.md
   'Archetyp',   // de, pl — modes/de/angebot.md, modes/pl/oferta.md
   'Arketipe',   // id   — modes/id/lowongan.md
-  'Arketype',   // da   — modes/da/oferta.md
+  'Arketype',   // da, nb — modes/da/oferta.md, modes/nb/stilling.md
   'Arketip',    // tr   — modes/tr/is-ilani.md
   'Архетип',    // ru, ua — modes/ru/oferta.md, modes/ua/oferta.md
 ];
@@ -972,8 +1158,10 @@ const REPORT_ARCHETYPE_RE = new RegExp(
 );
 
 function parseReport(reportPath) {
-  const content = readTextIfExists(reportPath);
-  if (content === null) return null;
+  const raw = readTextIfExists(reportPath);
+  if (raw === null) return null;
+  // Reports saved with CRLF endings: the gap-table pattern's `.*?\n` cannot cross a CR.
+  const content = raw.replace(/\r\n?/g, '\n');
   const report = {
     company: null,
     role: null,
@@ -1031,11 +1219,15 @@ function parseReport(reportPath) {
   // Extract Block A table (Role Summary) — works with both EN and ES headers
   // Archetype cell may be labeled "Archetype", "Arquetipo", or "Detected archetype" (drift from EN translation).
   const blockARegex = /\|\s*(?:Detected\s+)?(?:Archetype|Arquetipo)\s*\|\s*(.*?)\s*\|/i;
-  const seniorityRegex = /\|\s*(?:Seniority|Nivel|Level)\s*\|\s*(.*?)\s*\|/i;
-  const remoteRegex = /\|\s*(?:Remote|Remoto|Location)\s*\|\s*(.*?)\s*\|/i;
-  const teamRegex = /\|\s*(?:Team|Team size|Equipo)\s*\|\s*(.*?)\s*\|/i;
+  // The Chinese labels are the ones modes/zh/oferta.md and modes/zh-TW/oferta.md
+  // gloss each Block A row with, which is what a `language.output: zh-CN` report
+  // writes in the label cell. Without them every such report read as remote /
+  // seniority / team "unknown".
+  const seniorityRegex = /\|\s*(?:Seniority|Nivel|Level|资深程度|資深程度)\s*\|\s*(.*?)\s*\|/i;
+  const remoteRegex = /\|\s*(?:Remote|Remoto|Location|工作模式)\s*\|\s*(.*?)\s*\|/i;
+  const teamRegex = /\|\s*(?:Team|Team size|Equipo|团队规模|團隊規模)\s*\|\s*(.*?)\s*\|/i;
   const compRegex = /\|\s*(?:Comp|Salary|Salario|Listed salary)\s*\|\s*(.*?)\s*\|/i;
-  const domainRegex = /\|\s*(?:Domain|Dominio|Industry)\s*\|\s*(.*?)\s*\|/i;
+  const domainRegex = /\|\s*(?:Domain|Dominio|Industry|(?:技术)?领域|(?:技術)?領域)\s*\|\s*(.*?)\s*\|/i;
 
   // Fallback: report header field `Archetype: ...` (newer reports use this).
   const headerArchRegex = REPORT_ARCHETYPE_RE;
@@ -1121,12 +1313,21 @@ function classifyRemote(raw) {
   if (/\b(us[- ]?only|canada[- ]?only|residents only|usa only|us residents|canada residents)\b/.test(lower)) return 'geo-restricted';
   if (/\bargentina\s+remote\s+only\b/.test(lower)) return 'geo-restricted';
   if (/\b(hybrid|on-?site|office|columbus|cape town|relocat)\b/.test(lower)) return 'hybrid/onsite';
+  // Chinese values carry no word boundaries, so they are matched as plain
+  // substrings. "不支持远程" is checked here, before the remote bucket below
+  // reads its "远程". A negated requirement ("无需到岗", "不需要坐班") is not
+  // an onsite one.
+  if (/(?<!(?:无|無|不)(?:需|須|须|必|用)要?)(?:混合|现场|現場|到岗|到崗|坐班|进办公室|進辦公室)|不支持(?:纯|純)?(?:远程|遠端|遠程)/.test(lower)) return 'hybrid/onsite';
+  // Every global rule runs before either regional fallback, so a mixed value
+  // such as "全球远程（fully remote）" is not caught by the English "remote".
   // (?<!\w)/(?!\w) not \b: the "70+" signal ends in "+", and a trailing \b
   // never matches after a symbol edge, so "remote in 70+ countries" fell
   // through to the weaker 'regional remote' bucket. Word alternatives behave
   // identically under either boundary, so this only rescues the "70+" case.
   if (/(?<!\w)(global|anywhere|worldwide|no restrict|70\+|work from anywhere)(?!\w)/.test(lower)) return 'global remote';
+  if (/全球(?:远程|遠端|遠程)|不限地[点點區区]/.test(lower)) return 'global remote';
   if (/\b(remote|latam|americas|brazil|fully remote)\b/.test(lower)) return 'regional remote';
+  if (/远程|遠端|遠程|居家办公|居家辦公/.test(lower)) return 'regional remote';
   return 'unknown';
 }
 
@@ -1140,7 +1341,7 @@ function classifyCompanySize(teamSize) {
   if (!teamSize) return 'unknown';
   const lower = teamSize.toLowerCase();
   // Extract numbers
-  const nums = lower.match(/[\d,]+/g);
+  const nums = lower.match(/\d[\d,]*/g);
   if (nums) {
     const max = Math.max(...nums.map(n => parseInt(n.replace(/,/g, ''))));
     if (max <= 50) return 'startup';
@@ -1153,14 +1354,23 @@ function classifyCompanySize(teamSize) {
 }
 
 // --- Extract hard blocker keywords from gaps ---
-function extractBlockerType(gap) {
-  const desc = gap.description.toLowerCase();
-  const sev = gap.severity.toLowerCase();
+export function extractBlockerType(gap) {
+  const rawDesc = String(gap?.description ?? '');
+  const desc = rawDesc.toLowerCase();
+  const sev = String(gap?.severity ?? '').toLowerCase();
   if (sev.includes('nice') || sev.includes('soft')) return null; // skip soft gaps
   if (/\b(residency|us[- ]only|canada|location|visa|geo|country|region)\b/.test(desc)) return 'geo-restriction';
-  if (/\b(javascript|typescript|python|ruby|java|go|rust|node|react|angular|vue|django|flask|rails)\b/.test(desc)) return 'stack-mismatch';
+  // Check exact-case Go / shared tech mentions before fallback short keywords so
+  // English phrases ("ready to go on-site", "go-to-market") never shadow onsite-requirement.
+  if (extractTechMentions(rawDesc).length > 0) return 'stack-mismatch';
+  // The French expression "point de vue" means "point of view".
+  if (/\b(node|vue)\b/.test(desc.replace(/\bpoints?\s+de\s+vue\b/g, ' '))) return 'stack-mismatch';
   if (/\b(senior|staff|lead|principal|director|manager|head)\b/.test(desc)) return 'seniority-mismatch';
   if (/\b(hybrid|on-?site|office|relocat)\b/.test(desc)) return 'onsite-requirement';
+  // Chinese hard stops, in the same order as the English checks above.
+  if (/签证|簽證|工作许可|工作許可|地点|地點|地域|国家|國家|迁居|遷居|搬迁|搬遷/.test(desc)) return 'geo-restriction';
+  if (/年限|资深|資深|职级|職級|级别|級別/.test(desc)) return 'seniority-mismatch';
+  if (/混合|到岗|到崗|坐班|现场|現場|不支持(?:纯|純)?(?:远程|遠端|遠程)/.test(desc)) return 'onsite-requirement';
   return 'other';
 }
 
@@ -1198,12 +1408,26 @@ function discardReasonKey(label) {
   return label.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
+// An id followed by a note ("geo_restriction: relocation to Singapore") is
+// still that id. The text before the first colon is matched by the same
+// spelling rule and the note is dropped; a label is cut nowhere else.
+function canonicalDiscardReason(label, vocabulary) {
+  if (!vocabulary) return null;
+  const key = discardReasonKey(label);
+  if (vocabulary.has(key)) return key;
+  const colon = label.search(/[:：]/);
+  if (colon < 1) return null;
+  const head = discardReasonKey(label.slice(0, colon));
+  return vocabulary.has(head) ? head : null;
+}
+
 /**
  * Forecasts stay separate from recorded outcomes (#2785). The base is tracker
  * entries whose linked report explicitly supplies prediction data, including
  * an empty list; a missing or malformed field is unknown, not an empty forecast.
  * All statuses remain eligible: advancing later does not erase a prediction.
- * Only canonical ids from templates/discard-reasons.yml enter the shares. Every
+ * Only canonical ids from templates/discard-reasons.yml enter the shares; an id
+ * followed by a colon and a note counts as that id. Every
  * other label is listed under `predictedDiscardReasonOther` with its own
  * spelling (case and surrounding whitespace normalized) and is never counted
  * in `predictedDiscardReasonStats`.
@@ -1239,8 +1463,8 @@ export function buildPredictedDiscardReasonSignals(enriched, vocabulary = loadDi
     const canonical = new Set();
     const other = new Set();
     for (const reason of reasons) {
-      const key = discardReasonKey(reason);
-      if (vocabulary?.has(key)) canonical.add(key);
+      const key = canonicalDiscardReason(reason, vocabulary);
+      if (key) canonical.add(key);
       else other.add(reason);
     }
     for (const reason of canonical) counts.set(reason, (counts.get(reason) || 0) + 1);
@@ -1349,7 +1573,115 @@ function buildPatternSignals(enriched) {
 }
 
 // --- Main analysis ---
-export function analyze(entries = parseTracker()) {
+// --- Interview rate by role family (#6028) ---
+// Advisory and read-only: groups rows by role family and reports how often each
+// family reached Interview, so a user can see where applications convert. It
+// never feeds scoring, targeting or portals.yml.
+//
+// Role family = the archetype recorded in the row's report; rows without one
+// fall back to the first matching keyword group below (first match wins), and
+// otherwise land in "Unclassified". The table is built in and deliberately
+// small; it is system-layer code, so user-specific families belong in report
+// archetypes (user layer), not here.
+const ROLE_FAMILY_KEYWORDS = Object.freeze([
+  ['HR / people operations', /\b(hr|human resources|talent|recruit\w*|payroll|people (ops|operations|partner|coordinator))\b/i],
+  ['Learning and development', /\b(instruction\w*|learning|training|curriculum|l&d|e-?learning|educator|teacher)\b/i],
+  ['Administrative', /\b(administrat\w*|office|receptionist|secretary|executive assistant|clerk)\b/i],
+  ['Data and reporting', /\b(data|analyst|analytics|reporting|bi)\b/i],
+  ['Software engineering', /\b(software|engineer\w*|developer|devops|programmer)\b/i],
+]);
+const UNCLASSIFIED_FAMILY = 'Unclassified';
+const familyKey = (name) => name.normalize('NFKC').toLowerCase();
+const UNCLASSIFIED_KEY = familyKey(UNCLASSIFIED_FAMILY);
+// A suggestion needs at least this many applications in the family AND a rate
+// at least this multiple of the overall rate. Below either, only counts print.
+let MIN_FAMILY_N = 20;
+const MIN_FAMILY_LIFT = 2;
+const NOT_ENOUGH_DATA = 'not enough data';
+
+export function roleFamilyOf(entry) {
+  const archetype = String(entry?.report?.archetype ?? '').trim();
+  if (archetype) return archetype;
+  const role = String(entry?.role ?? '');
+  for (const [family, re] of ROLE_FAMILY_KEYWORDS) {
+    if (re.test(role)) return family;
+  }
+  return UNCLASSIFIED_FAMILY;
+}
+
+/** Wilson 95% interval for k of n, as percentages with one decimal. */
+function wilson95(k, n) {
+  if (n === 0) return null;
+  const z = 1.96, p = k / n, d = 1 + (z * z) / n;
+  const centre = (p + (z * z) / (2 * n)) / d;
+  const half = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / d;
+  const r1 = (x) => Math.round(x * 1000) / 10;
+  return [r1(Math.max(0, centre - half)), r1(Math.min(1, centre + half))];
+}
+
+/**
+ * Interview rate per role family. "Reached interview" folds the status-log the
+ * same way stats.mjs/funnel-velocity.mjs do (recoverFunnelStages), so a row
+ * rejected after an interview still counts; with no ledger it falls back to
+ * the current status. Only rows that were actually applied count.
+ *
+ * @param {Array} enriched - tracker rows (num, role, normalizedStatus, report).
+ * @param {string} [statusLogContent] - raw data/status-log.tsv text.
+ */
+export function buildRoleFamilyInterviewRate(enriched, statusLogContent = '', { minFamilyN = MIN_FAMILY_N } = {}) {
+  const ledger = parseStatusLogStages(statusLogContent);
+  const statusByNum = new Map(enriched.map(e => [e.num, e.normalizedStatus]));
+  const reached = recoverFunnelStages(statusByNum, ledger);
+  const r1 = (x) => Math.round(x * 10) / 10;
+
+  const groups = new Map();
+  const seen = new Set();
+  let applied = 0, interviews = 0;
+  for (const e of enriched) {
+    if (seen.has(e.num)) continue;
+    seen.add(e.num);
+    const rank = reached.get(e.num) || 0;
+    if (rank < 1) continue;
+    const family = roleFamilyOf(e);
+    const key = familyKey(family);
+    if (!groups.has(key)) groups.set(key, { family, applied: 0, interviews: 0 });
+    const g = groups.get(key);
+    g.applied++;
+    applied++;
+    if (rank >= 4) { g.interviews++; interviews++; }
+  }
+
+  const families = [...groups.entries()].map(([key, g]) => {
+    const sufficientSample = g.applied >= minFamilyN;
+    const lifts = interviews > 0 && g.interviews > 0
+      && g.interviews * applied >= MIN_FAMILY_LIFT * interviews * g.applied;
+    const suggest = key !== UNCLASSIFIED_KEY && sufficientSample && lifts;
+    return {
+      family: g.family,
+      applied: g.applied,
+      interviews: g.interviews,
+      ratePct: r1((g.interviews / g.applied) * 100),
+      ci95Pct: sufficientSample ? wilson95(g.interviews, g.applied) : null,
+      sufficientSample,
+      verdict: suggest ? 'suggest' : (sufficientSample ? 'no clear lift' : NOT_ENOUGH_DATA),
+    };
+  }).sort((a, b) => b.applied - a.applied || a.family.localeCompare(b.family));
+
+  const overallRatePct = applied > 0 ? r1((interviews / applied) * 100) : null;
+  const suggestions = families.filter(f => f.verdict === 'suggest').map(f =>
+    `${f.family}: ${f.interviews}/${f.applied} reached interview (${f.ratePct}%) vs ${overallRatePct}% overall -- consider weighting more applications here. Advisory only; location, pay and visa fit may still outweigh it.`);
+
+  return {
+    basis: ledger.length > 0 ? 'ledger' : 'snapshot',
+    minFamilyN,
+    minLiftRatio: MIN_FAMILY_LIFT,
+    overall: { applied, interviews, ratePct: overallRatePct },
+    families,
+    suggestions,
+  };
+}
+
+export function analyze(entries = parseTracker(), { statusLogContent } = {}) {
   if (entries.length === 0) {
     // noData marks this as the empty-tracker case rather than a failure, so the
     // exit status below does not have to match on the message text.
@@ -1634,6 +1966,7 @@ export function analyze(entries = parseTracker()) {
     funnel,
     scoreComparison,
     archetypeBreakdown,
+    roleFamilyInterviewRate: buildRoleFamilyInterviewRate(enriched, statusLogContent ?? readStatusLog()),
     blockerAnalysis,
     remotePolicy,
     companySizeBreakdown,
@@ -1659,7 +1992,7 @@ function printSummary(result) {
     return;
   }
 
-  const { metadata, funnel, scoreComparison, archetypeBreakdown, blockerAnalysis, remotePolicy, scoreThreshold, techStackGaps, discardReasonStats, recommendations } = result;
+  const { metadata, funnel, scoreComparison, archetypeBreakdown, roleFamilyInterviewRate, blockerAnalysis, remotePolicy, scoreThreshold, techStackGaps, discardReasonStats, recommendations } = result;
 
   console.log(`\n${'='.repeat(60)}`);
   console.log(`  Pattern Analysis — ${metadata.analysisDate}`);
@@ -1683,6 +2016,21 @@ function printSummary(result) {
     if (stats.count > 0) {
       console.log(`  ${group.padEnd(15)} avg ${stats.avg}/5  (${stats.count} entries, range ${stats.min}-${stats.max})`);
     }
+  }
+
+  // Interview rate by role family (#6028)
+  const rf = roleFamilyInterviewRate;
+  if (rf && rf.families.length > 0) {
+    console.log('\nINTERVIEW RATE BY ROLE FAMILY');
+    console.log('-'.repeat(40));
+    console.log(`  overall ${rf.overall.interviews}/${rf.overall.applied} reached interview (${rf.overall.ratePct}%)${rf.basis === 'ledger' ? '; status-log history folded' : ''}`);
+    for (const f of rf.families) {
+      const ci = f.ci95Pct ? ` 95% CI ${f.ci95Pct[0]}-${f.ci95Pct[1]}%` : '';
+      const tail = f.verdict === 'suggest' ? 'focus here' : f.verdict;
+      console.log(`  ${f.family.slice(0, 28).padEnd(28)} n=${String(f.applied).padStart(3)}  ${String(f.interviews).padStart(2)} interviews  ${String(f.ratePct).padStart(5)}%${ci}  ${tail}`);
+    }
+    for (const s of rf.suggestions) console.log(`  -> ${s}`);
+    console.log(`  A suggestion needs n >= ${rf.minFamilyN} and a rate >= ${rf.minLiftRatio}x overall.`);
   }
 
   // Blockers
@@ -1766,8 +2114,10 @@ function printSummary(result) {
   if (via && (via.breakdown.length > 0 || via.directSubmitted > 0)) {
     console.log('\nVIA CHANNEL ANALYSIS (agency vs direct, #1596)');
     console.log('-'.repeat(40));
-    console.log(`  direct  ${String(via.directSubmitted).padStart(3)} apps  ${String(via.directAdvanceRate).padStart(3)}% advance`);
-    console.log(`  agency  ${String(via.agencySubmitted).padStart(3)} apps  ${String(via.agencyAdvanceRate).padStart(3)}% advance`);
+    // A channel with no submissions has no rate; "—" keeps the column aligned.
+    const pct = (r) => (r == null ? '   —' : `${String(r).padStart(3)}%`);
+    console.log(`  direct  ${String(via.directSubmitted).padStart(3)} apps  ${pct(via.directAdvanceRate)} advance`);
+    console.log(`  agency  ${String(via.agencySubmitted).padStart(3)} apps  ${pct(via.agencyAdvanceRate)} advance`);
     if (via.unknownVia > 0) {
       console.log(`  unknown ${String(via.unknownVia).padStart(3)} apps  (no Via recorded — not counted in either channel)`);
     }
@@ -1807,6 +2157,7 @@ if (isMainModule(import.meta.url)) {
   validateFlags(args, KNOWN_FLAGS, USAGE, {
     valueFlags: VALUE_FLAGS,
     requireOperand: true,
+    rejectPositionals: true,
   });
 
   const rawMinThreshold = flagValue(args, '--min-threshold');
@@ -1819,6 +2170,16 @@ if (isMainModule(import.meta.url)) {
       process.exit(1);
     }
     MIN_THRESHOLD = Number(rawMinThreshold);
+  }
+
+  if (hasFlag(args, '--min-family-n')) {
+    const rawMinFamilyN = flagValue(args, '--min-family-n');
+    if (rawMinFamilyN === undefined || !/^\d+$/.test(String(rawMinFamilyN)) ||
+        !Number.isSafeInteger(Number(rawMinFamilyN)) || Number(rawMinFamilyN) < 1) {
+      console.error(`Error: --min-family-n requires a positive integer, got "${rawMinFamilyN ?? ''}"`);
+      process.exit(1);
+    }
+    MIN_FAMILY_N = Number(rawMinFamilyN);
   }
 
   if (hasFlag(args, '--min-vendor-n')) {

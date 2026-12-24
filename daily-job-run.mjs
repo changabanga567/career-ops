@@ -23,6 +23,7 @@
  * career-ops modes never add it (AGENTS.md → Ethical Use).
  */
 
+import { freshLaunchOptions } from './apply-scope.mjs';
 import { shortlist, instructions, decision, onsiteRule, onsiteInstructions } from './lib/fit.mjs';
 import { centralDay, remaining } from './lib/application-queue.mjs';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
@@ -456,6 +457,16 @@ async function main() {
     // 0. Shared-repo workflow: take in the other workers' leads and results.
     const handoff = !opts.dryRun && existsSync(join(DATA_ROOT, 'handoff'));
     if (handoff && runNode('handoff-sync.mjs', ['in'], { label: 'Handoff: leads and results from the other workers' }) !== 0) throw Error('Sync failed. Stopping before applications.');
+
+    // Resumes and applications both need a browser. Find out now, not after hours of evaluations.
+    if (!opts.dryRun && !(opts.skipEvaluate && opts.skipApply)) {
+      try {
+        const { chromium } = await import('playwright');
+        await (await chromium.launch(freshLaunchOptions({ headless: true }))).close();
+      } catch (err) {
+        throw new Error(`the browser does not start, so no resume or application can work: ${String(err.message).split('\n')[0]}`);
+      }
+    }
 
     // 1. Scan
     if (!opts.skipScan && !opts.dryRun) {
