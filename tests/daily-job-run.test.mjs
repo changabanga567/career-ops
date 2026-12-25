@@ -4,7 +4,7 @@
 import assert from 'assert/strict';
 import { join } from 'path';
 import { looksNonUs, parsePipeline, pdfPageCount, rankLeads, resumeFileName, trackerCsv } from '../lib/daily-run.mjs';
-import { agentCommand, agentPrompt, agentTools, parseArgs, resolveExportDir, onsiteAnswers } from '../daily-job-run.mjs';
+import { agentCommand, agentPrompt, agentTools, parseArgs, resolveExportDir, onsiteAnswers, finishParkedScan, parkedSources, refusedBoards, scanGapWarning } from '../daily-job-run.mjs';
 import { pass, fail } from './helpers.mjs';
 
 console.log('\nDaily job run');
@@ -153,4 +153,31 @@ check('parseArgs: submit is opt-in; numbers validated', () => {
   assert.deepEqual([o.submit, o.since, o.max, o.skipScan], [true, 2, 5, true]);
   assert.throws(() => parseArgs(['--max', 'x']), /whole number/);
   assert.throws(() => parseArgs(['--nope']), /unknown option/);
+});
+
+check('a throttled scan is continued after a pause until every company is read', () => {
+  const states = [{ parked: { greenhouse: { resumeAt: 732 } } }, { parked: { greenhouse: { resumeAt: 1900 } } }, null];
+  let i = 0, waits = 0;
+  const left = finishParkedScan({ read: () => states[i], resume: () => { i++; }, wait: () => { waits++; } });
+  assert.deepEqual([left, i, waits], [[], 2, 2]);
+});
+
+check('a scan that stops moving gives up and reports where', () => {
+  let runs = 0;
+  const left = finishParkedScan({ read: () => ({ parked: { greenhouse: { resumeAt: 732 } } }), resume: () => { runs++; }, wait: () => {} });
+  assert.equal(runs, 2);
+  assert.match(scanGapWarning({ parked: left }), /greenhouse stopped at company 732/);
+});
+
+check('no pause when nothing is parked', () => {
+  assert.deepEqual(parkedSources(null), []);
+  assert.deepEqual(finishParkedScan({ read: () => null, resume: () => assert.fail('resumed'), wait: () => assert.fail('waited') }), []);
+});
+
+check('refused boards are read from the scan summary and reported', () => {
+  assert.equal(refusedBoards('Companies scanned:  11221\nUnreachable boards: 6780 (6748 rate-limited)\n'), 6748);
+  assert.equal(refusedBoards('Unreachable boards: 12\n'), 0);
+  assert.equal(refusedBoards('nothing here'), null);
+  assert.match(scanGapWarning({ rateLimited: 6748 }), /INCOMPLETE SCAN: 6748 company boards refused/);
+  assert.equal(scanGapWarning({ rateLimited: 3 }), null);
 });

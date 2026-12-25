@@ -151,20 +151,73 @@ function acquireLock() {
   return () => rmSync(LOCK_PATH, { force: true });
 }
 
-function runNode(script, args, { label } = {}) {
+function runNode(script, args, { label, onOutput } = {}) {
   console.log(`\n── ${label} ──\n$ node ${script} ${args.join(' ')}`);
-  const r = spawnSync(process.execPath, [join(CODE_ROOT, script), ...args], { cwd: CODE_ROOT, stdio: 'inherit' });
+  // onOutput: capture stdout to read it, and still print it once the script ends.
+  const r = spawnSync(process.execPath, [join(CODE_ROOT, script), ...args], { cwd: CODE_ROOT, stdio: ['inherit', onOutput ? 'pipe' : 'inherit', 'inherit'], encoding: 'utf-8', maxBuffer: 256 * 1024 * 1024 });
+  if (onOutput) {
+    process.stdout.write(r.stdout ?? '');
+    onOutput(r.stdout ?? '');
+  }
   return r.status ?? 1;
 }
 
 // ── 1. Scan ──────────────────────────────────────────────────────────
 
+/** Sources the full scan parked because the host asked it to slow down. */
+export function parkedSources(checkpoint) {
+  const parked = checkpoint?.parked;
+  return parked && typeof parked === 'object' ? Object.entries(parked).map(([name, at]) => ({ name, resumeAt: Number(at?.resumeAt) || 0 })) : [];
+}
+
+/**
+ * Continue a throttled scan in small batches with a pause before each one. Stops when
+ * nothing is parked, when two batches in a row get no further, or after maxRounds.
+ * Returns the sources still unread.
+ */
+export function finishParkedScan({ read, resume, wait, maxRounds = 15 }) {
+  let parked = parkedSources(read());
+  for (let round = 0, stuck = 0; parked.length && round < maxRounds && stuck < 2; round++) {
+    const before = JSON.stringify(parked);
+    wait();
+    resume();
+    parked = parkedSources(read());
+    stuck = JSON.stringify(parked) === before ? stuck + 1 : 0;
+  }
+  return parked;
+}
+
+/** Plain-words warning when a scan could not read many boards; null when it read nearly all of them. */
+export function scanGapWarning({ rateLimited = 0, parked = [] } = {}) {
+  const gaps = [];
+  if (rateLimited >= 100) gaps.push(`${rateLimited} company boards refused the scan`);
+  for (const { name, resumeAt } of parked) gaps.push(`${name} stopped at company ${resumeAt}`);
+  return gaps.length ? `INCOMPLETE SCAN: ${gaps.join('; ')}. New jobs there were NOT seen, so "nothing new" does not mean there were none.` : null;
+}
+
+/** Boards that refused the scan, from scan-ats-full's printed summary; null when it printed none. */
+export function refusedBoards(output) {
+  const line = String(output).match(/^Unreachable boards:\s*\d+(?:\s*\((\d+) rate-limited\))?/m);
+  return line ? Number(line[1] ?? 0) : null;
+}
+
+const SCAN_PAUSE_MS = 240_000;
+
 function scan(settings, since) {
-  const results = [];
-  results.push(runNode('scan.mjs', ['--since', String(since), '--quiet'], { label: 'Scan: your tracked companies' }));
+  runNode('scan.mjs', ['--since', String(since), '--quiet'], { label: 'Scan: your tracked companies' });
   const ats = [].concat(settings.scan_full_ats ?? []).filter(Boolean);
-  if (ats.length) results.push(runNode('scan-ats-full.mjs', ['--ats', ats.join(','), '--since', String(since)], { label: `Scan: every ${ats.join('/')} company` }));
-  return results;
+  if (!ats.length) return null;
+  const args = ['--ats', ats.join(','), '--since', String(since)];
+  const read = () => readJson(join(DATA_ROOT, 'data', 'cache', 'ats-full-checkpoint.json'), null);
+  let rateLimited = 0;
+  const onOutput = (text) => { rateLimited = refusedBoards(text) ?? rateLimited; };
+  const status = runNode('scan-ats-full.mjs', args, { label: `Scan: every ${ats.join('/')} company`, onOutput });
+  const parked = status === 0 ? finishParkedScan({
+    read,
+    resume: () => runNode('scan-ats-full.mjs', [...args, '--resume'], { label: 'Scan: continue after a pause', onOutput }),
+    wait: () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SCAN_PAUSE_MS),
+  }) : parkedSources(read());
+  return scanGapWarning({ rateLimited, parked });
 }
 
 // ── 2. Evaluate ──────────────────────────────────────────────────────
@@ -470,8 +523,9 @@ async function main() {
 
     // 1. Scan
     if (!opts.skipScan && !opts.dryRun) {
-      scan(settings, since);
+      summary.scanGap = scan(settings, since);
       summary.scanned = true;
+      if (summary.scanGap) console.warn(`\n⚠️  ${summary.scanGap}`);
     }
 
     // 2. Evaluate the newest U.S. leads
