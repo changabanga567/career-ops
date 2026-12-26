@@ -27,3 +27,12 @@ test('select before slicing, hold uncertain, isolate answers and prioritize comp
  assert.deepEqual(selectQueue(root,[other,job],{limit:1}),[job]);
  for (const s of ['submitted','captcha','not_confirmed','submit_unconfirmed','needs_code']){log(s);assert.deepEqual(selectQueue(root,[job,other,other],{}),[other])}
 });
+test('two rejected sign-ins in a row hold the job so the account is not locked',t=>{
+ const root=mkdtempSync(join(tmpdir(),'queue-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+ const dir=join(root,'data','auto-apply');mkdirSync(dir,{recursive:true});
+ const log=(...all)=>writeFileSync(join(dir,'log.jsonl'),all.map((status,i)=>JSON.stringify({...job,status,at:new Date(Date.now()-(all.length-i)*60000).toISOString()})).join('\n'));
+ log('auth_failed');assert.deepEqual(selectQueue(root,[job,other],{}),[job,other]);
+ log('auth_failed','auth_failed');assert.deepEqual(selectQueue(root,[job,other],{}),[other]);
+ assert.deepEqual(selectQueue(root,[job,other],{force:true}),[job,other]);
+ log('auth_failed','auth_failed','error');assert.deepEqual(selectQueue(root,[job,other],{}),[job,other]);
+});
